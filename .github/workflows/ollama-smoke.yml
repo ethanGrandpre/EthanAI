@@ -1,0 +1,33 @@
+name: Live Ollama integration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install integration dependencies
+        run: pip install -r requirements.txt
+      - name: Start disposable Ollama instance
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ethan-ollama"
+          docker run -d --name ethan-ollama -p 127.0.0.1:11434:11434 -e OLLAMA_NO_CLOUD=1 \
+            -v "${RUNNER_TEMP}/ethan-ollama:/root/.ollama" ollama/ollama:0.40.21
+      - name: Verify discovery, download, chat and deletion
+        env:
+          PYTHONPATH: .
+        run: |
+          export ETHANAI_LIVE_TEST_MODELS="${RUNNER_TEMP}/ethan-ollama/models"
+          python tests/live_ollama.py
+      - name: Read server logs after failure
+        if: failure()
+        run: docker logs ethan-ollama || true
