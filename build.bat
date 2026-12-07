@@ -16,4 +16,4 @@ if errorlevel 1 (
 ) else (
     ISCC.exe "/DMyAppVersion=%ETHAN_VERSION%" EthanAI.iss || exit /b 1
 )
-powershell -NoProfile -Command "Compress-Archive -LiteralPath 'dist\EthanAI' -DestinationPath 'release\EthanAI-Portable.zip' -Force; if (-not $?) { exit 1 }; Get-FileHash 'release\EthanAI-Setup.exe','release\EthanAI-Portable.zip' -Algorithm SHA256 | ForEach-Object { '{0}  {1}' -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } | Set-Content 'release\SHA256SUMS.txt' -Encoding ascii"
+.venv\Scripts\python.exe scripts\package_windows.py || exit /b 1
