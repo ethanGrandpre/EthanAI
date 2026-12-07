@@ -3,6 +3,8 @@ import ctypes
 import html
 import json
 import os
+import queue
+import socket
 import re
 import shutil
 import subprocess
@@ -161,46 +163,58 @@ class Ollama:
     def stream(self, path, payload, stop, emit):
         if stop.is_set():
             raise Cancelled()
-        result = {}
-        with self.request("POST", path, payload, stream=True) as response:
-            finished = threading.Event()
+        updates = queue.SimpleQueue()
+        connection = [None]
 
-            def close_on_cancel():
-                while not finished.wait(0.1):
-                    if stop.is_set():
-                        # urllib3's blocking read can hold the response lock during close.
-                        conn = getattr(response.raw, "_connection", None)
-                        sock = getattr(conn, "sock", None)
-                        if sock is None:
-                            try:
-                                sock = response.raw._fp.fp.raw._sock
-                            except AttributeError:
-                                pass
-                        if sock is not None:
-                            try:
-                                sock.shutdown(2)
-                            except OSError:
-                                pass
-                        return
-
-            threading.Thread(target=close_on_cancel, daemon=True).start()
+        def receive():
             try:
-                for line in response.iter_lines(chunk_size=1):
-                    if stop.is_set():
-                        raise Cancelled()
-                    if line:
-                        result = json.loads(line)
-                        if result.get("error"):
-                            raise ValueError(result["error"])
-                        emit(result)
-            except (requests.RequestException, OSError, AttributeError):
-                if stop.is_set():
-                    raise Cancelled() from None
-                raise
+                with self.request("POST", path, payload, stream=True) as response:
+                    connection[0] = response
+                    for line in response.iter_lines(chunk_size=512):
+                        if stop.is_set():
+                            return
+                        if line:
+                            updates.put(("item", json.loads(line)))
+            except Exception as error:
+                updates.put(("error", error))
             finally:
-                finished.set()
-        if stop.is_set():
-            raise Cancelled()
+                connection[0] = None
+                updates.put(("end", None))
+
+        def interrupt():
+            response = connection[0]
+            if response is None:
+                return
+            transport = getattr(response.raw, "_connection", None)
+            sock = getattr(transport, "sock", None)
+            if sock is None:
+                try:
+                    sock = response.raw._fp.fp.raw._sock
+                except AttributeError:
+                    return
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        threading.Thread(target=receive, daemon=True).start()
+        result = {}
+        while True:
+            if stop.is_set():
+                interrupt()
+                raise Cancelled()
+            try:
+                kind, event = updates.get(timeout=0.08)
+            except queue.Empty:
+                continue
+            if kind == "end":
+                break
+            if kind == "error":
+                raise event
+            result = event
+            if result.get("error"):
+                raise ValueError(result["error"])
+            emit(result)
         if not result.get("done") and result.get("status") != "success":
             raise ValueError("Ollama closed the stream before completion.")
         return result
@@ -277,10 +291,32 @@ def blob_matches(path, size):
         return False
 
 
-def actual_bytes(st):
-    if hasattr(st, "st_blocks"):
-        return st.st_blocks * 512
-    return st.st_size
+def allocated_bytes(path):
+    if os.name != "nt":
+        stat = path.stat()
+        return stat.st_blocks * 512 if hasattr(stat, "st_blocks") else stat.st_size
+    import msvcrt
+
+    class StandardInfo(ctypes.Structure):
+        _fields_ = [("allocation", ctypes.c_int64), ("size", ctypes.c_int64), ("links", ctypes.c_uint32),
+                    ("delete_pending", ctypes.c_ubyte), ("directory", ctypes.c_ubyte)]
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    api.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    api.restype = ctypes.c_int
+    info = StandardInfo()
+    with path.open("rb") as file:
+        if not api(msvcrt.get_osfhandle(file.fileno()), 1, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    return info.allocation
+
+
+def free_disk(directory):
+    ancestor = next((p for p in (directory, *directory.parents) if p.exists()), None)
+    try:
+        return shutil.disk_usage(ancestor) if ancestor else None
+    except OSError:
+        return None
 
 
 def storage(directory, targets=()):
@@ -307,7 +343,7 @@ def storage(directory, targets=()):
             physical = {}
             for path in files:
                 if path.is_file():
-                    physical[path] = actual_bytes(path.stat())
+                    physical[path] = allocated_bytes(path)
             total = sum(physical.values())
             reclaim = sum(physical.get(blobs / digest.replace(":", "-"), 0)
                           for digest, count in removed.items() if count == counts[digest])
@@ -315,12 +351,7 @@ def storage(directory, targets=()):
             total, reclaim, valid = None, None, False
     else:
         total, reclaim = None, None
-    ancestor = next((p for p in (directory, *directory.parents) if p.exists()), None)
-    try:
-        disk = shutil.disk_usage(ancestor) if ancestor else None
-    except OSError:
-        disk = None
-    return {"total": total, "reclaim": reclaim if valid and targets == matched else None, "disk": disk}
+    return {"total": total, "reclaim": reclaim if valid and targets == matched else None, "disk": free_disk(directory)}
 
 
 def official_library():
@@ -370,14 +401,14 @@ def gpu_resources():
                                 timeout=3, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         rows = [line.rsplit(",", 3) for line in result.stdout.splitlines()]
         return "\n".join(f"{name.strip()} · {use.strip()}% · {mem.strip()} / {total.strip()} MiB"
-                         for name, use, mem, total in rows if len((name, use, mem, total)) == 4)
+                         for name, use, mem, total in (row for row in rows if len(row) == 4))
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return ""
 
 
 def resources(directory):
-    return {"cpu": psutil.cpu_percent(), "ram": psutil.virtual_memory(),
-            "disk": storage(directory)["disk"], "gpu": gpu_resources()}
+    return {"cpu": psutil.cpu_percent(interval=.12), "ram": psutil.virtual_memory(),
+            "disk": free_disk(directory), "gpu": gpu_resources()}
 
 
 def version_tuple(value):

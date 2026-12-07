@@ -9,7 +9,6 @@ import time
 from pathlib import Path
 
 import markdown
-from pygments.formatters import HtmlFormatter
 from PySide6.QtCore import QEvent, QProcess, Qt, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QColor, QTextCharFormat, QSyntaxHighlighter
 from PySide6.QtWidgets import (
@@ -18,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .core import TEXT_LIMIT
+from .math_html import Math
 
 PALETTES = {
     "Midnight": ("#0a0f1b", "#0e1524", "#131e31", "#1e2d46", "#e5eeff", "#91a4bf"),
@@ -127,8 +127,6 @@ class Input(QPlainTextEdit):
 def markdown_html(value):
     # Escape raw HTML and embedded images. Qt otherwise resolves document resources.
     value = re.sub(r"!\[([^\]]*)\]\([^\n]*?\)", r"[Image: \1]", value)
-    value = re.sub(r"(?<!\\)\$\$([\s\S]+?)\$\$|(?<![\\\w])\$([^\n$]+?)\$",
-                   lambda m: "`" + (m[1] or m[2]).strip().replace("\n", " ") + "`", value)
     from markdown.extensions import Extension
 
     class SafeHTML(Extension):
@@ -138,17 +136,24 @@ def markdown_html(value):
             md.inlinePatterns.deregister("image_link")
             md.inlinePatterns.deregister("image_reference")
 
-    result = markdown.markdown(value, extensions=[SafeHTML(), "fenced_code", "tables", "codehilite"],
+    result = markdown.markdown(value, extensions=[SafeHTML(), Math(), "fenced_code", "tables", "codehilite"],
                                extension_configs={"codehilite": {"guess_lang": False, "noclasses": True,
                                                                  "pygments_style": "monokai"}})
-    return re.sub(r"(?i)<img\b[^>]*>", "", result)
+    result = re.sub(r"(?i)<img\b[^>]*>", "", result)
+    return re.sub(r'(?i)\s+href="(?!https?://)[^"]*"', "", result)
 
 
 def secure_file(root, value, allow_missing=False):
     root = root.resolve(strict=True)
     raw = Path(value)
-    if raw.is_absolute() or any(part in {"..", ".git", ".ssh", ".aws", ".venv"} or
-                              part.lower().startswith(".env") or ":" in part for part in raw.parts):
+    def restricted(parts):
+        for part in parts:
+            name = part.casefold().rstrip(" .")
+            if not name or name.startswith(".env") or name in {".git", ".ssh", ".aws", ".venv"} or ":" in part:
+                return True
+        return False
+
+    if raw.is_absolute() or restricted(raw.parts):
         raise ValueError("Choose a regular project path inside the workspace.")
     unresolved = root / raw
     for parent in (unresolved, *unresolved.parents):
@@ -159,6 +164,8 @@ def secure_file(root, value, allow_missing=False):
     path = unresolved.resolve(strict=not allow_missing)
     if path == root or not path.is_relative_to(root):
         raise ValueError("The file is outside the workspace.")
+    if restricted(path.relative_to(root).parts):
+        raise ValueError("Choose a regular project path inside the workspace.")
     if path.exists() and not path.is_file():
         raise ValueError("Choose a regular file.")
     return path
@@ -357,6 +364,7 @@ class Workspace(QWidget):
 
 class Terminal(QWidget):
     activity = Signal(str)
+    assistance = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -384,6 +392,7 @@ class Terminal(QWidget):
     def add_session(self, kind):
         session = TerminalSession(kind, self.directory)
         session.activity.connect(self.activity)
+        session.assistance.connect(self.assistance)
         self.tabs.setCurrentIndex(self.tabs.addTab(session, kind))
         return session
 
@@ -403,6 +412,7 @@ class Terminal(QWidget):
 
 class TerminalSession(QWidget):
     activity = Signal(str)
+    assistance = Signal(str)
 
     def __init__(self, kind, directory):
         super().__init__()
@@ -432,7 +442,7 @@ class TerminalSession(QWidget):
         layout.setContentsMargins(5, 5, 5, 5)
         layout.addWidget(self.cwd_label)
         layout.addWidget(self.output, 1)
-        controls = row(self.command, self.run_button, self.stop_button)
+        controls = row(self.command, button("Ask AI", self.ask_ai), self.run_button, self.stop_button)
         controls.setStretch(0, 1)
         layout.addLayout(controls)
 
@@ -467,7 +477,14 @@ class TerminalSession(QWidget):
             self.process.setNativeArguments("/d /s /c \"" + text + "\"")
             self.process.start(cmd, [])
         else:
-            self.process.start("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", text])
+            system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+            powershell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            self.process.start(str(powershell), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", text])
+
+    def ask_ai(self):
+        task, ok = QInputDialog.getText(self, "Ask EthanAI for a command", f"What should the {self.kind} command do?")
+        if ok and task.strip():
+            self.assistance.emit(f"Suggest a {self.kind} command for this task. Explain how to review the command before running it.\n\n{task.strip()}")
 
     def read_output(self):
         import locale

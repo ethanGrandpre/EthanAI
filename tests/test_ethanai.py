@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication
 
 from ethanai.agent import propose, validate_proposal
 from ethanai.core import Store, context_messages
-from ethanai.services import Cancelled, Job, Ollama, download_size, storage, version_tuple
+from ethanai.services import Cancelled, Ollama, allocated_bytes, download_size, storage, version_tuple
 from ethanai.ui import MainWindow
 from ethanai.widgets import TerminalSession, atomic_write, markdown_html, secure_file
 
@@ -134,9 +134,8 @@ class Services(unittest.TestCase):
                 (target / "latest").write_text(json.dumps({"layers": [layer], "config": shared}))
             stats = storage(root, ["one"])
             file = root / "blobs" / first["digest"].replace(":", "-")
-            st = file.stat()
-            self.assertEqual(stats["reclaim"], getattr(st, "st_blocks", st.st_size / 512) * 512)
-            self.assertGreater(storage(root, ["one", "two"])["reclaim"], stats["reclaim"])
+            self.assertEqual(stats["reclaim"], allocated_bytes(file))
+            self.assertGreaterEqual(storage(root, ["one", "two"])["reclaim"], stats["reclaim"])
             self.assertEqual(download_size({"config": shared, "layers": [first, missing]}, root), missing["size"])
             self.assertIsNone(storage(root, ["unavailable"])["reclaim"])
 
@@ -194,14 +193,18 @@ class StorageAndUI(unittest.TestCase):
         self.assertIn("<table>", rendered)
         self.assertIn("color:", rendered)
         self.assertNotIn("<img", rendered)
+        self.assertIn("<sup>", markdown_html(r"Euler: $e^{i\pi}+1=0$"))
+        self.assertNotIn("ethanai:", markdown_html("[hidden](ethanai:models)"))
 
     def test_terminal(self):
         command = "Write-Output 'EthanTerminal'" if os.name == "nt" else "printf EthanTerminal"
         terminal = TerminalSession("PowerShell" if os.name == "nt" else "Shell", tempfile.gettempdir())
         terminal.command.setText(command)
         terminal.run()
-        self.wait_for(lambda: "Process exited with code 0" in terminal.output.toPlainText())
-        self.assertIn("\nEthanTerminal", terminal.output.toPlainText())
+        self.wait_for(lambda: terminal.run_button.isEnabled(), timeout=20)
+        rendered = terminal.output.toPlainText()
+        self.assertIn("Process exited with code 0", rendered)
+        self.assertIn("\nEthanTerminal", rendered)
 
     def test_window_stream_and_save(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

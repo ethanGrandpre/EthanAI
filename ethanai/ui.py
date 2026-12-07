@@ -150,7 +150,7 @@ class MainWindow(QMainWindow):
         rail_layout.setContentsMargins(7, 12, 7, 10)
         self.rail_buttons = []
         for short, full, action in [
-            ("☰", "Conversations", self.toggle_history), ("＋", "New chat", self.new_chat),
+            ("☰", "History", self.toggle_history), ("＋", "New chat", self.new_chat),
             ("◈", "Chat", self.show_chat), ("⌘", "Workspace", self.show_workspace),
             ("▣", "Terminal", self.toggle_terminal), ("⚙", "Settings", self.show_settings),
         ]:
@@ -179,6 +179,7 @@ class MainWindow(QMainWindow):
         self.vertical.addWidget(self.center)
         self.terminal = Terminal()
         self.terminal.activity.connect(self.set_status)
+        self.terminal.assistance.connect(self.terminal_assistance)
         self.vertical.addWidget(self.terminal)
         self.terminal.hide()
         self.vertical.setStretchFactor(0, 1)
@@ -295,6 +296,7 @@ class MainWindow(QMainWindow):
         self.theme = setting(self.pref, "theme")
         self.setStyleSheet(stylesheet(self.theme, setting(self.pref, "accent"), int(setting(self.pref, "font"))))
         self.input.resize_input()
+        self.update_rail()
 
     def restore_layout(self):
         state = self.pref.value("window")
@@ -320,7 +322,7 @@ class MainWindow(QMainWindow):
         self.update_rail()
 
     def update_rail(self):
-        self.rail.setFixedWidth(52 if self.rail_collapsed else 125)
+        self.rail.setFixedWidth(52 if self.rail_collapsed else max(137, int(setting(self.pref, "font")) * 10))
         for nav, short, full in self.rail_buttons:
             nav.setText(short if self.rail_collapsed else f"{short}  {full}")
         self.rail_toggle.setText("›" if self.rail_collapsed else "‹  Collapse")
@@ -339,6 +341,11 @@ class MainWindow(QMainWindow):
             current = self.terminal.tabs.currentWidget()
             if current:
                 current.command.setFocus()
+
+    def terminal_assistance(self, prompt):
+        self.show_chat()
+        self.input.setPlainText(prompt)
+        self.input.setFocus()
 
     def focus_search(self):
         self.history.show()

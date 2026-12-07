@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 import sys
 from pathlib import Path
-from PyInstaller.utils.hooks import copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct, VSVersionInfo,
 )
@@ -23,7 +23,7 @@ if sys.platform == "win32":
 
 analysis = Analysis(
     ["main.py"], pathex=[SPECPATH], binaries=[],
-    datas=[(str(Path(SPECPATH) / "ethanai" / "assets"), "ethanai/assets")] + copy_metadata("Pygments"),
+    datas=[(str(Path(SPECPATH) / "ethanai" / "assets"), "ethanai/assets")] + copy_metadata("Pygments") + collect_data_files("latex2mathml"),
     hiddenimports=["markdown.extensions.fenced_code", "markdown.extensions.tables", "markdown.extensions.codehilite",
                    "pygments.lexers.python", "pygments.lexers.shell", "pygments.lexers.javascript",
                    "pygments.lexers.data", "pygments.lexers.markup", "pygments.lexers.c_cpp",

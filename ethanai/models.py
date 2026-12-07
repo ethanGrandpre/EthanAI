@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 
 from .core import byte_size, setting
 from .services import (
-    Job, Ollama, SEED_MODELS, download_size, label as classification, model_manifest,
+    Job, Ollama, SEED_MODELS, download_size, free_disk, label as classification, model_manifest,
     model_parts, model_path, official_library, registry_config, storage,
 )
 from .widgets import button, label, row
@@ -171,7 +171,7 @@ class Models(QDialog):
             except (requests.RequestException, OSError, ValueError, KeyError):
                 config = {}
             required = download_size(manifest, directory)
-            disk = storage(directory)["disk"]
+            disk = free_disk(directory)
             ram = psutil.virtual_memory().available
             from .services import layer_sizes
             weights = sum(layer_sizes(manifest).values())
@@ -270,7 +270,6 @@ class Models(QDialog):
 
     def classify(self, name):
         options = ["Publisher metadata", "User-defined unrestricted", "User-defined standard"]
-        value, ok = QMessageBox.StandardButton.No, False
         from PySide6.QtWidgets import QInputDialog
         value, ok = QInputDialog.getItem(self, "Model classification", name, options, 0, False)
         if ok:
@@ -400,7 +399,7 @@ class Models(QDialog):
 
         def pull(stop, emit):
             required = download_size(model_manifest(name), directory)
-            disk = storage(directory)["disk"]
+            disk = free_disk(directory)
             if required is None or disk is None or required > disk.free:
                 raise ValueError("Insufficient verified disk space for this download.")
             return Ollama().stream("/api/pull", {"model": name, "stream": True}, stop, emit)
