@@ -1,0 +1,19 @@
+EthanAI third-party components
+
+The Windows distribution includes Qt and Qt for Python 6.10.2 (PySide6 and
+Shiboken6) under LGPL version 3. The license and the referenced GPL text are
+included in this directory.
+
+Corresponding source for the bundled versions:
+https://code.qt.io/cgit/qt/qtbase.git/tag/?h=v6.10.2
+https://code.qt.io/cgit/qt/qttools.git/tag/?h=v6.10.2
+https://code.qt.io/cgit/qt/qtdeclarative.git/tag/?h=v6.10.2
+https://code.qt.io/cgit/pyside/pyside-setup.git/tag/?h=v6.10.2
+
+The Windows build ships the Qt and Shiboken shared libraries separately in
+the EthanAI distribution. The LGPL allows you to replace those libraries
+with interface-compatible versions and debug changes to them.
+
+Python license terms and the other runtime packages’ notices are included
+alongside this directory where supplied by the upstream distributions.
+The EthanAI build files identify the dependency versions.

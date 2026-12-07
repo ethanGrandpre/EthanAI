@@ -21,9 +21,20 @@ if sys.platform == "win32":
               VarFileInfo([VarStruct("Translation", [1033, 1200])])],
     )
 
+runtime_notices = [
+    "Pygments", "Markdown", "psutil", "latex2mathml", "requests", "certifi", "charset-normalizer",
+    "idna", "urllib3", "PySide6-Essentials", "shiboken6",
+]
+notices = [(str(Path(SPECPATH) / "licenses"), "licenses")]
+for package in runtime_notices:
+    notices.extend(copy_metadata(package))
+python_license = Path(sys.base_prefix) / "LICENSE.txt"
+if python_license.is_file():
+    notices.append((str(python_license), "licenses/python"))
+
 analysis = Analysis(
     ["main.py"], pathex=[SPECPATH], binaries=[],
-    datas=[(str(Path(SPECPATH) / "ethanai" / "assets"), "ethanai/assets")] + copy_metadata("Pygments") + collect_data_files("latex2mathml"),
+    datas=[(str(Path(SPECPATH) / "ethanai" / "assets"), "ethanai/assets")] + notices + collect_data_files("latex2mathml"),
     hiddenimports=["markdown.extensions.fenced_code", "markdown.extensions.tables", "markdown.extensions.codehilite",
                    "pygments.lexers.python", "pygments.lexers.shell", "pygments.lexers.javascript",
                    "pygments.lexers.data", "pygments.lexers.markup", "pygments.lexers.c_cpp",

@@ -454,6 +454,8 @@ class MainWindow(QMainWindow):
         self.model_updated()
 
     def show_settings(self):
+        if not self.can_navigate():
+            return
         old = setting(self.pref, "storage")
         if Preferences(self.pref, self).exec():
             if setting(self.pref, "storage") != old:

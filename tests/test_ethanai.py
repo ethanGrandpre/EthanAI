@@ -9,6 +9,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -16,7 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 from ethanai.agent import propose, validate_proposal
 from ethanai.core import Store, context_messages
-from ethanai.services import Cancelled, Ollama, allocated_bytes, download_size, storage, version_tuple
+from ethanai.services import Cancelled, Ollama, allocated_bytes, credential, download_size, storage, version_tuple
 from ethanai.ui import MainWindow
 from ethanai.widgets import TerminalSession, atomic_write, markdown_html, secure_file
 
@@ -139,6 +140,17 @@ class Services(unittest.TestCase):
             self.assertEqual(download_size({"config": shared, "layers": [first, missing]}, root), missing["size"])
             self.assertIsNone(storage(root, ["unavailable"])["reclaim"])
 
+    @unittest.skipUnless(os.name == "nt", "Windows Credential Manager")
+    def test_windows_credentials(self):
+        target = "test-" + uuid4().hex
+        try:
+            self.assertEqual(credential(target), "")
+            credential(target, "temporary-test-value")
+            self.assertEqual(credential(target), "temporary-test-value")
+        finally:
+            credential(target, "")
+        self.assertEqual(credential(target), "")
+
     def test_context_and_versions(self):
         messages = [{"role": "user", "content": "A" * 10000},
                     {"role": "assistant", "content": "context"},
@@ -205,6 +217,16 @@ class StorageAndUI(unittest.TestCase):
         rendered = terminal.output.toPlainText()
         self.assertIn("Process exited with code 0", rendered)
         self.assertIn("\nEthanTerminal", rendered)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Command Prompt")
+    def test_cmd(self):
+        terminal = TerminalSession("CMD", tempfile.gettempdir())
+        terminal.command.setText('echo "Ethan CMD"')
+        terminal.run()
+        self.wait_for(lambda: terminal.run_button.isEnabled(), timeout=15)
+        rendered = terminal.output.toPlainText()
+        self.assertIn("Process exited with code 0", rendered)
+        self.assertIn('\n"Ethan CMD"', rendered)
 
     def test_window_stream_and_save(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

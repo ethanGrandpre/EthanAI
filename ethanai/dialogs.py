@@ -1,7 +1,6 @@
 import hashlib
 import re
 from pathlib import Path
-from urllib.parse import urlparse
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -71,6 +70,8 @@ class Preferences(QDialog):
         controls.rejected.connect(self.reject)
         layout.addLayout(row(button("Reset defaults", self.reset), None, controls))
         self.fill()
+        self.fields["provider"].currentTextChanged.connect(self.update_controls)
+        self.update_controls()
 
     def page(self, tabs, name):
         body = QWidget()
@@ -118,6 +119,11 @@ class Preferences(QDialog):
                 widget.setPlainText(value)
             else:
                 widget.setText(value)
+
+    def update_controls(self):
+        cloud = self.fields["provider"].currentText() == "CLOUD"
+        for key in ("top_k", "seed", "gpu", "keepalive"):
+            self.fields[key].setEnabled(not cloud)
 
     def reset(self):
         self.fill(True)

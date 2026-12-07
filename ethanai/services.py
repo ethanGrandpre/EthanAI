@@ -89,9 +89,15 @@ def credential(target, value=None):
             _session_credentials[target] = value
         return _session_credentials.get(target, "")
     api = ctypes.WinDLL("Advapi32", use_last_error=True)
+    ptr = ctypes.POINTER(Credential)
+    api.CredReadW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ptr)]
+    api.CredWriteW.argtypes = [ptr, ctypes.c_uint32]
+    api.CredDeleteW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    api.CredFree.argtypes = [ctypes.c_void_p]
+    api.CredFree.restype = None
     name = f"EthanAI/{target}"
     if value is None:
-        pointer = ctypes.POINTER(Credential)()
+        pointer = ptr()
         if not api.CredReadW(name, 1, 0, ctypes.byref(pointer)):
             error = ctypes.get_last_error()
             if error == 1168:
