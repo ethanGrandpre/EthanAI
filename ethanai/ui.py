@@ -1,28 +1,27 @@
 import difflib
-import html
 import json
 import os
 import re
 import shutil
 from pathlib import Path
 
-import psutil
 from PySide6.QtCore import QProcess, QSignalBlocker, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QSizePolicy,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSizePolicy,
     QSplitter, QStackedWidget, QStyledItemDelegate, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from . import VERSION
 from .agent import INSTRUCTIONS, propose
-from .core import CODE, MODEL_NAME, Store, asset_path, attachment, byte_size, context_messages, data_path, is_true, setting, settings
+from .appearance import brand_pixmap, line_icon
+from .core import CODE, MODEL_NAME, Store, attachment, byte_size, context_messages, data_path, is_true, setting, settings
 from .dialogs import Preferences, latest_release, verify_update
 from .models import Models
-from .services import LOCAL, Job, Ollama, label as classification, model_path, resources
+from .services import Job, Ollama, label as classification, model_path, resources
 from .widgets import (
-    PALETTES, Input, Terminal, Workspace, atomic_write, button, label, markdown_html, mono,
+    PALETTES, Input, Terminal, Workspace, accent_ink, atomic_write, button, label, markdown_html, mono,
     read_project, row, secure_file, stylesheet,
 )
 
@@ -50,9 +49,9 @@ class ModelDelegate(QStyledItemDelegate):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"EthanAI · Desktop")
+        self.setWindowTitle("EthanAI")
         self.setMinimumSize(850, 600)
-        self.resize(1350, 820)
+        self.resize(1250, 780)
         self.pref = settings()
         self.store = self.open_store()
         self.chat = self.store.create()
@@ -62,7 +61,6 @@ class MainWindow(QMainWindow):
         self.lookup = 0
         self.external_consent = set()
         self.cloud_aliases = set()
-        self.current_stats = {}
         self.live_text = ""
         self.dirty_render = False
         self.proposal_snapshots = []
@@ -75,6 +73,7 @@ class MainWindow(QMainWindow):
         self.restore_layout()
         self.render_history()
         self.render()
+        self.input.setFocus()
         self.refresh_models()
         self.poll_resources()
         self.monitor = QTimer(self, interval=5000)
@@ -99,78 +98,75 @@ class MainWindow(QMainWindow):
         job.settled.connect(job.deleteLater)
         return job.start()
 
+    def icon_button(self, title, icon, action, *, visible_text="", style="icon", shortcut=""):
+        control = button(visible_text, action, style)
+        control.setAccessibleName(title)
+        control.setToolTip(f"{title} ({shortcut})" if shortcut else title)
+        if not visible_text:
+            control.setFixedWidth(32)
+        self.icons.append((control, icon, style))
+        return control
+
     def build(self):
+        self.icons = []
         shell = QWidget()
         self.setCentralWidget(shell)
         outer = QVBoxLayout(shell)
         outer.setSpacing(0)
         outer.setContentsMargins(0, 0, 0, 0)
+
         top = QWidget(objectName="top")
         bar = row()
+        bar.setContentsMargins(18, 9, 15, 9)
+        bar.setSpacing(8)
         top.setLayout(bar)
-        bar.setContentsMargins(14, 10, 14, 10)
-        icon = QLabel()
-        icon.setPixmap(QPixmap(str(asset_path("ethanai.png"))).scaled(38, 38, Qt.AspectRatioMode.KeepAspectRatio,
-                                                                       Qt.TransformationMode.SmoothTransformation))
-        bar.addWidget(icon)
+        self.brand_mark = QLabel()
+        self.brand_mark.setFixedSize(25, 25)
+        bar.addWidget(self.brand_mark)
         bar.addWidget(label("EthanAI", "brand"))
-        bar.addSpacing(14)
-        self.mode = QComboBox()
-        self.mode.addItems(["Chat", "Code", "Agent"])
-        self.mode.setToolTip("Chat for conversation, Code for programming help, Agent for reviewable workspace proposals.")
-        self.mode.currentTextChanged.connect(self.switch_mode)
-        bar.addWidget(self.mode)
+        bar.addSpacing(12)
+        self.history_button = self.icon_button("Toggle conversation history", "history", self.toggle_history,
+                                               shortcut="Ctrl+B")
+        self.chat_button = button("Chat", self.show_chat, "nav")
+        self.workspace_button = button("Workspace", self.show_workspace, "nav")
+        for control in (self.history_button, self.chat_button, self.workspace_button):
+            control.setCheckable(True)
+            bar.addWidget(control)
+        self.chat_button.setChecked(True)
         bar.addStretch()
-        self.provider = QComboBox()
+
+        self.provider = QComboBox(objectName="providerSelect")
+        self.provider.setAccessibleName("Inference location")
+        self.provider.setToolTip("Inference location")
         self.provider.addItems(["LOCAL", "CLOUD", "REMOTE"])
         self.provider.setCurrentText(setting(self.pref, "provider"))
         self.provider.currentTextChanged.connect(self.switch_provider)
         bar.addWidget(self.provider)
-        self.model = QComboBox(editable=True)
+        self.model = QComboBox(editable=True, objectName="modelSelect")
+        self.model.setAccessibleName("Model")
         self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.model.setMinimumWidth(180)
-        self.model.setMaximumWidth(320)
+        self.model.setMinimumWidth(166)
+        self.model.setMaximumWidth(250)
         self.model.setMaxVisibleItems(12)
         self.model.setItemDelegate(ModelDelegate(self.model))
-        self.model.lineEdit().setPlaceholderText("Select or type a model")
+        self.model.view().setMinimumWidth(265)
+        self.model.lineEdit().setObjectName("modelField")
+        self.model.lineEdit().setPlaceholderText("Select model")
         self.model.lineEdit().editingFinished.connect(self.model_updated)
         self.model.activated.connect(lambda _: self.model_updated())
         bar.addWidget(self.model)
-        bar.addWidget(button("Models", self.show_models))
-        self.details_button = button("Details", self.toggle_details)
-        bar.addWidget(self.details_button)
+        bar.addWidget(button("Models", self.show_models, "nav"))
+        bar.addWidget(self.icon_button("Settings", "settings", self.show_settings, shortcut="Ctrl+,"))
         outer.addWidget(top)
-        mid = QWidget()
-        mid_layout = QHBoxLayout(mid)
-        mid_layout.setContentsMargins(0, 0, 0, 0)
-        mid_layout.setSpacing(0)
-        rail = QWidget(objectName="rail")
-        self.rail = rail
-        rail_layout = QVBoxLayout(rail)
-        rail_layout.setContentsMargins(7, 12, 7, 10)
-        self.rail_buttons = []
-        for short, full, action in [
-            ("☰", "History", self.toggle_history), ("＋", "New chat", self.new_chat),
-            ("◈", "Chat", self.show_chat), ("⌘", "Workspace", self.show_workspace),
-            ("▣", "Terminal", self.toggle_terminal), ("⚙", "Settings", self.show_settings),
-        ]:
-            nav = button("", action, "railButton")
-            nav.setToolTip(full)
-            self.rail_buttons.append((nav, short, full))
-            rail_layout.addWidget(nav)
-        rail_layout.addStretch()
-        self.rail_toggle = button("‹", self.toggle_rail, "railButton")
-        self.rail_toggle.setToolTip("Collapse or expand navigation")
-        rail_layout.addWidget(self.rail_toggle)
-        mid_layout.addWidget(rail)
-        self.rail_collapsed = False
-        self.update_rail()
+        outer.addWidget(QWidget(objectName="divider"))
+
         self.split = QSplitter()
         self.split.setChildrenCollapsible(False)
-        mid_layout.addWidget(self.split, 1)
+        self.split.setHandleWidth(4)
         self.build_history()
         self.vertical = QSplitter(Qt.Orientation.Vertical)
         self.vertical.setChildrenCollapsible(False)
+        self.vertical.setHandleWidth(4)
         self.center = QStackedWidget()
         self.build_chat()
         self.workspace = Workspace()
@@ -186,20 +182,30 @@ class MainWindow(QMainWindow):
         self.split.addWidget(self.vertical)
         self.build_details()
         self.split.setStretchFactor(1, 1)
-        outer.addWidget(mid, 1)
-        footer = QFrame()
-        footer.setObjectName("top")
+        outer.addWidget(self.split, 1)
+        outer.addWidget(QWidget(objectName="divider"))
+
+        footer = QWidget(objectName="footer")
         footer_row = row()
-        footer_row.setContentsMargins(14, 4, 14, 4)
-        self.status = label("Ready", "hint")
+        footer_row.setContentsMargins(14, 2, 12, 2)
+        footer_row.setSpacing(5)
+        self.status = label("Checking Ollama…", "status")
+        self.status.setAccessibleName("Status")
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         footer_row.addWidget(self.status, 1)
-        footer_row.addWidget(label(f"WINDOWS DESKTOP  /  v{VERSION}", "caption"))
+        self.terminal_button = self.icon_button("Toggle terminal", "terminal", self.toggle_terminal,
+                                                visible_text="Terminal", style="statusButton", shortcut="Ctrl+`")
+        self.details_button = self.icon_button("Toggle details", "details", self.toggle_details,
+                                               visible_text="Details", style="statusButton")
+        for control in (self.terminal_button, self.details_button):
+            control.setCheckable(True)
+            footer_row.addWidget(control)
         footer.setLayout(footer_row)
         outer.addWidget(footer)
         self.shortcuts = [
             QShortcut(QKeySequence(keys), self, activated=action)
-            for keys, action in [("Ctrl+N", self.new_chat), ("Ctrl+K", self.focus_search), ("Ctrl+,", self.show_settings),
+            for keys, action in [("Ctrl+N", self.new_chat), ("Ctrl+K", self.focus_search),
+                                 ("Ctrl+B", self.toggle_history), ("Ctrl+,", self.show_settings),
                                  ("Ctrl+`", self.toggle_terminal), ("Ctrl+O", self.show_workspace),
                                  ("Ctrl+S", self.workspace.save), ("Escape", self.cancel)]
         ]
@@ -207,52 +213,113 @@ class MainWindow(QMainWindow):
     def build_history(self):
         self.history = QWidget(objectName="side")
         sidebar = QVBoxLayout(self.history)
-        sidebar.setContentsMargins(13, 17, 13, 10)
-        sidebar.addLayout(row(label("CONVERSATIONS", "caption"), None, button("+", self.new_chat)))
-        self.search = QLineEdit(placeholderText="Search conversations")
+        sidebar.setContentsMargins(13, 13, 13, 8)
+        sidebar.setSpacing(9)
+        add = self.icon_button("New conversation", "plus", self.new_chat, shortcut="Ctrl+N")
+        more = self.icon_button("Conversation actions", "more", None)
+        menu = QMenu(more)
+        menu.addAction("Rename or move conversation", self.organize)
+        menu.addAction("Delete conversation…", self.delete_chat)
+        menu.addSeparator()
+        menu.addAction("Import conversation…", self.import_chat)
+        menu.addAction("Export conversation…", self.export_chat)
+        more.setMenu(menu)
+        heading = row(label("History", "panelTitle"), None, more, add)
+        heading.setSpacing(1)
+        sidebar.addLayout(heading)
+        self.search = QLineEdit(placeholderText="Search conversations", objectName="historySearch")
+        self.search.setAccessibleName("Search conversations")
         self.search.textChanged.connect(self.render_history)
         sidebar.addWidget(self.search)
-        self.convos = QListWidget()
+        self.convos = QListWidget(objectName="conversationList")
+        self.convos.setAccessibleName("Conversation history")
+        self.convos.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.convos.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.convos.itemActivated.connect(self.open_item)
         self.convos.itemClicked.connect(self.open_item)
         sidebar.addWidget(self.convos, 1)
-        sidebar.addLayout(row(button("Organize", self.organize), button("Delete", self.delete_chat)))
-        sidebar.addLayout(row(button("Import", self.import_chat), button("Export", self.export_chat)))
-        self.history.setMinimumWidth(175)
+        self.history.setMinimumWidth(188)
         self.split.addWidget(self.history)
 
     def build_chat(self):
         page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(19, 14, 19, 13)
-        self.chat_title = label("New conversation")
-        self.chat_title.setStyleSheet("font-size:17px; font-weight:700;")
-        self.chat_state = label("CHAT", "caption")
-        layout.addLayout(row(self.chat_title, None, self.chat_state))
-        self.transcript = QTextBrowser()
-        self.transcript.setObjectName("transcript")
+        shell = QHBoxLayout(page)
+        shell.setContentsMargins(26, 0, 26, 0)
+        canvas = QWidget()
+        canvas.setMaximumWidth(760)
+        shell.addStretch(1)
+        shell.addWidget(canvas, 9)
+        shell.addStretch(1)
+        layout = QVBoxLayout(canvas)
+        layout.setContentsMargins(0, 14, 0, 17)
+        layout.setSpacing(12)
+
+        self.welcome = QWidget()
+        welcome = QVBoxLayout(self.welcome)
+        welcome.setContentsMargins(0, 0, 0, 10)
+        welcome.setSpacing(10)
+        self.welcome_mark = QLabel()
+        self.welcome_mark.setFixedSize(46, 46)
+        welcome.addWidget(self.welcome_mark)
+        welcome.addWidget(label("What are we building?", "welcomeTitle", True))
+        self.top_space = QWidget()
+        layout.addWidget(self.top_space, 4)
+        layout.addWidget(self.welcome)
+
+        self.chat_title = label("New conversation", "chatTitle", True)
+        layout.addWidget(self.chat_title)
+        self.transcript = QTextBrowser(objectName="transcript")
+        self.transcript.setAccessibleName("Conversation")
         self.transcript.setOpenLinks(False)
+        self.transcript.setFrameShape(QFrame.Shape.NoFrame)
+        self.transcript.document().setDocumentMargin(0)
         self.transcript.anchorClicked.connect(self.transcript_action)
         layout.addWidget(self.transcript, 1)
-        composer = QWidget(objectName="composer")
+
+        composer = QFrame(objectName="composer")
         compose = QVBoxLayout(composer)
-        compose.setContentsMargins(9, 8, 9, 8)
-        compose.setSpacing(5)
+        compose.setContentsMargins(11, 9, 9, 8)
+        compose.setSpacing(3)
         self.attachment_text = label("", "hint", True)
         self.attachment_text.hide()
         compose.addWidget(self.attachment_text)
         self.input = Input()
         self.input.submit.connect(self.send)
-        compose.addWidget(self.input)
-        self.attach_button = button("+ Attach", self.attach)
-        self.remove_attach = button("Clear attachments", self.clear_attachments)
+        self.input.setAccessibleName("Message EthanAI")
+        self.input.setToolTip("Enter to send. Shift+Enter for a new line. /help for commands.")
+        self.prompt = QLabel()
+        self.prompt.setFixedSize(18, 25)
+        prompt_row = QHBoxLayout()
+        prompt_row.setSpacing(4)
+        prompt_row.addWidget(self.prompt, alignment=Qt.AlignmentFlag.AlignTop)
+        prompt_row.addWidget(self.input, 1)
+        compose.addLayout(prompt_row)
+        self.mode = QComboBox(objectName="modeSelect")
+        self.mode.setAccessibleName("Assistant mode")
+        self.mode.addItems(["Chat", "Code", "Agent"])
+        self.mode.setToolTip("Chat for conversation, Code for programming help, Agent for reviewable workspace proposals.")
+        self.mode.currentTextChanged.connect(self.switch_mode)
+        self.attach_button = self.icon_button("Attach files", "attach", self.attach, visible_text="Attach", style="nav")
+        self.remove_attach = button("Clear attachments", self.clear_attachments, "nav")
         self.remove_attach.hide()
-        self.send_button = button("Send  ↗", self.send, "primary")
-        self.stop_button = button("Stop", self.cancel)
+        self.send_button = self.icon_button("Send message", "send", self.send, visible_text="Send",
+                                            style="primary", shortcut="Enter")
+        self.stop_button = button("Stop", self.cancel, "nav")
+        self.stop_button.setToolTip("Stop generation (Esc)")
         self.stop_button.hide()
-        compose.addLayout(row(self.attach_button, self.remove_attach, label("Shift + Enter for newline", "hint"),
-                              None, self.stop_button, self.send_button))
+        compose.addLayout(row(self.mode, self.attach_button, self.remove_attach, None, self.stop_button, self.send_button))
         layout.addWidget(composer)
+
+        self.quick_actions = QWidget()
+        self.browse_prompt = button("Browse models", self.show_models, "quick")
+        actions = row(self.browse_prompt,
+                      button("Open a project", self.open_project, "quick"), None)
+        actions.setSpacing(6)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.quick_actions.setLayout(actions)
+        layout.addWidget(self.quick_actions)
+        self.bottom_space = QWidget()
+        layout.addWidget(self.bottom_space, 6)
         self.center.addWidget(page)
 
     def build_details(self):
@@ -260,7 +327,7 @@ class MainWindow(QMainWindow):
         pane = QVBoxLayout(self.details)
         pane.setContentsMargins(14, 17, 14, 10)
         self.details.setMinimumWidth(205)
-        pane.addWidget(label("LIVE DETAILS", "caption"))
+        pane.addWidget(label("Details", "panelTitle"))
         pane.addSpacing(7)
         self.connection = label("Checking Ollama…", wrap=True)
         self.active_model = label("No model selected", wrap=True)
@@ -294,48 +361,57 @@ class MainWindow(QMainWindow):
 
     def apply_theme(self):
         self.theme = setting(self.pref, "theme")
-        self.setStyleSheet(stylesheet(self.theme, setting(self.pref, "accent"), int(setting(self.pref, "font"))))
+        accent = setting(self.pref, "accent")
+        self.setStyleSheet(stylesheet(self.theme, accent, int(setting(self.pref, "font"))))
+        _, _, _, _, _, muted = PALETTES.get(self.theme, PALETTES["Midnight"])
+        for control, icon, style in self.icons:
+            color = accent_ink(accent) if style == "primary" else muted
+            control.setIcon(line_icon(icon, color))
+        self.brand_mark.setPixmap(brand_pixmap(25, accent))
+        self.welcome_mark.setPixmap(brand_pixmap(46, accent))
+        self.prompt.setPixmap(line_icon("prompt", accent).pixmap(16, 16))
         self.input.resize_input()
-        self.update_rail()
 
     def restore_layout(self):
         state = self.pref.value("window")
         if state:
             self.restoreGeometry(state)
-        self.split.setSizes([225, 805, 253])
+        self.split.setSizes([218, 803, 229])
         self.vertical.setSizes([540, 225])
         for splitter, key in [(self.split, "split"), (self.vertical, "vertical")]:
             state = self.pref.value(key)
             if state:
                 splitter.restoreState(state)
-        self.history.setVisible(self.pref.value("history_visible", True, type=bool))
-        self.details.setVisible(self.pref.value("details_visible", True, type=bool))
-        self.terminal.setVisible(self.pref.value("terminal_visible", False, type=bool))
-        self.rail_collapsed = self.pref.value("rail_collapsed", False, type=bool)
-        self.update_rail()
+        self.set_history(self.pref.value("history_visible", True, type=bool))
+        self.set_details(self.pref.value("detail_drawer_visible", False, type=bool), poll=False)
+        terminal = self.pref.value("terminal_visible", False, type=bool)
+        self.terminal.setVisible(terminal)
+        self.terminal_button.setChecked(terminal)
         folder = self.pref.value("workspace", "")
         if folder and Path(folder).is_dir():
             self.workspace.set_root(folder)
 
-    def toggle_rail(self):
-        self.rail_collapsed = not self.rail_collapsed
-        self.update_rail()
-
-    def update_rail(self):
-        self.rail.setFixedWidth(52 if self.rail_collapsed else max(137, int(setting(self.pref, "font")) * 10))
-        for nav, short, full in self.rail_buttons:
-            nav.setText(short if self.rail_collapsed else f"{short}  {full}")
-        self.rail_toggle.setText("›" if self.rail_collapsed else "‹  Collapse")
+    def set_history(self, visible):
+        self.history.setVisible(visible)
+        self.history_button.setChecked(visible)
 
     def toggle_history(self):
-        self.history.setVisible(self.history.isHidden())
+        self.set_history(self.history.isHidden())
+
+    def set_details(self, visible, poll=True):
+        self.details.setVisible(visible)
+        self.details_button.setChecked(visible)
+        if visible and poll:
+            self.poll_resources()
 
     def toggle_details(self):
-        self.details.setVisible(self.details.isHidden())
+        self.set_details(self.details.isHidden())
 
     def toggle_terminal(self):
-        self.terminal.setVisible(self.terminal.isHidden())
-        if self.terminal.isVisible():
+        visible = self.terminal.isHidden()
+        self.terminal.setVisible(visible)
+        self.terminal_button.setChecked(visible)
+        if visible:
             if self.vertical.sizes()[1] < 180:
                 self.vertical.setSizes([max(200, self.height() - 295), 245])
             current = self.terminal.tabs.currentWidget()
@@ -348,22 +424,29 @@ class MainWindow(QMainWindow):
         self.input.setFocus()
 
     def focus_search(self):
-        self.history.show()
+        self.set_history(True)
         self.search.setFocus()
 
     def show_chat(self):
         self.center.setCurrentIndex(0)
+        self.chat_button.setChecked(True)
+        self.workspace_button.setChecked(False)
         self.input.setFocus()
 
     def show_workspace(self):
         self.center.setCurrentIndex(1)
+        self.chat_button.setChecked(False)
+        self.workspace_button.setChecked(True)
+
+    def open_project(self):
+        self.show_workspace()
+        self.workspace.choose()
 
     def workspace_changed(self, path):
         self.pref.setValue("workspace", path)
         self.terminal.set_directory(path)
 
     def switch_mode(self, mode):
-        self.chat_state.setText(mode.upper())
         if mode == "Agent":
             self.set_status("Agent · Workspace file context and reviewable change proposals")
         self.show_chat()
@@ -414,6 +497,8 @@ class MainWindow(QMainWindow):
                         self.model.setItemData(self.model.count() - 1, why, Qt.ItemDataRole.ToolTipRole)
                 self.model.setEditText(active or (self.model.itemText(0) if mode == "LOCAL" else ""))
             self.connection.setText(f"{mode} · Connected")
+            if not self.generation:
+                self.set_status(f"{mode.title()} Ollama connected")
             self.model_updated()
 
         def unavailable(error):
@@ -421,7 +506,7 @@ class MainWindow(QMainWindow):
                 self.connection.setText(f"{mode} · Model list unavailable")
                 self.connection.setToolTip(error)
                 if mode == "LOCAL":
-                    self.set_status("Local Ollama offline. Start Ollama or open setup from /help.")
+                    self.set_status("Ollama offline · /help for setup")
 
         self.job(retrieve, populate, unavailable)
 
@@ -436,6 +521,9 @@ class MainWindow(QMainWindow):
 
     def update_model_details(self, name):
         self.active_model.setText(name or "No model selected")
+        self.browse_prompt.setVisible(not name)
+        if not self.model.lineEdit().hasFocus():
+            self.model.lineEdit().setCursorPosition(0)
         why = classification(self.pref, name)
         self.badge.setVisible(bool(why))
         self.badge.setToolTip(why)
@@ -587,16 +675,13 @@ class MainWindow(QMainWindow):
         self.chat_title.setText(self.chat["title"])
         bg, panel, surface, line, color, muted = PALETTES.get(self.theme, PALETTES["Midnight"])
         accent = setting(self.pref, "accent")
-        if not self.chat["messages"] and not self.live_text:
-            self.transcript.setHtml(f"""
-                <div style="margin:34px 8px;color:{color};">
-                <p style="color:{accent};font-size:12pt;font-weight:bold;">ETHANAI WORKSPACE</p>
-                <h1 style="font-size:27pt;">Start a conversation</h1>
-                <p style="color:{muted};font-size:12pt;">Choose an Ollama model or open the model manager to download one.</p>
-                <p style="margin-top:24px;"><a style="color:{accent};" href="ethanai:models">Browse models</a>
-                &nbsp;&nbsp;&nbsp;<a style="color:{accent};" href="ethanai:workspace">Open a project</a></p>
-                </div>
-            """)
+        empty = not (self.chat["messages"] or self.live_text)
+        for widget in (self.welcome, self.top_space, self.quick_actions, self.bottom_space):
+            widget.setVisible(empty)
+        self.transcript.setVisible(not empty)
+        self.chat_title.setVisible(not empty)
+        if empty:
+            self.transcript.clear()
             return
         items = []
         messages = list(self.chat["messages"])
@@ -618,7 +703,7 @@ class MainWindow(QMainWindow):
                     actions.extend([f'<a href="ethanai:copy/{i}/{j}">Copy code {j+1}</a>',
                                     f'<a href="ethanai:save/{i}/{j}">Save code {j+1}</a>'])
             links = " &nbsp;·&nbsp; ".join(actions)
-            items.append(f"""<table width="100%" cellspacing="0" cellpadding="11" bgcolor="{panel if is_user else bg}">
+            items.append(f"""<table width="100%" cellspacing="0" cellpadding="12" bgcolor="{panel if is_user else bg}">
                 <tr><td><span style="font-weight:bold;color:{shade};">{title}</span>{body}
                 <p style="font-size:9pt;color:{muted};">{links}</p></td></tr></table><p style="font-size:3pt;">&nbsp;</p>""")
         bar = self.transcript.verticalScrollBar()
@@ -642,13 +727,6 @@ class MainWindow(QMainWindow):
         if url.scheme() != "ethanai":
             return
         action, *parts = url.path().split("/")
-        if action == "models":
-            self.show_models()
-            return
-        if action == "workspace":
-            self.show_workspace()
-            self.workspace.choose()
-            return
         if not self.can_navigate():
             return
         try:
@@ -696,7 +774,7 @@ class MainWindow(QMainWindow):
         actions = {
             "/help": self.help_dialog, "/models": self.show_models,
             "/settings": self.show_settings, "/terminal": self.toggle_terminal,
-            "/memory": self.memory, "/stats": lambda: self.details.show(),
+            "/memory": self.memory, "/stats": lambda: self.set_details(True),
         }
         if command in actions:
             actions[command]()
@@ -878,6 +956,8 @@ class MainWindow(QMainWindow):
         self.proposal_snapshots = snapshots
         self.task_state.setText(f"Checklist ready · {len(snapshots)} file changes awaiting review")
         self.review_button.setVisible(bool(snapshots))
+        if snapshots:
+            self.set_details(True)
         self.generation_finished(metadata, result_context, pretty)
 
     def review_changes(self):
@@ -960,7 +1040,7 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("EthanAI help")
         box.setText("Commands and shortcuts")
         box.setInformativeText("/help · /model [name] · /models · /clear · /settings · /terminal · /memory · /stats\n\n"
-                              "Ctrl+N new chat · Ctrl+K search · Ctrl+O workspace\n"
+                              "Ctrl+N new chat · Ctrl+K search · Ctrl+B history · Ctrl+O workspace\n"
                               "Ctrl+S save file · Ctrl+` terminal · Esc stop")
         setup = box.addButton("Ollama setup", QMessageBox.ButtonRole.ActionRole)
         box.addButton(QMessageBox.StandardButton.Close)
@@ -1060,8 +1140,8 @@ class MainWindow(QMainWindow):
             return
         for key, value in {
             "window": self.saveGeometry(), "split": self.split.saveState(), "vertical": self.vertical.saveState(),
-            "history_visible": not self.history.isHidden(), "details_visible": not self.details.isHidden(),
-            "terminal_visible": not self.terminal.isHidden(), "rail_collapsed": self.rail_collapsed,
+            "history_visible": not self.history.isHidden(), "detail_drawer_visible": not self.details.isHidden(),
+            "terminal_visible": not self.terminal.isHidden(),
         }.items():
             self.pref.setValue(key, value)
         self.pref.sync()

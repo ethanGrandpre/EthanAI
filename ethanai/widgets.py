@@ -1,66 +1,123 @@
-import difflib
-import html
-import json
 import os
 import re
 import shutil
 import tempfile
-import time
 from pathlib import Path
 
 import markdown
 from PySide6.QtCore import QEvent, QProcess, Qt, Signal
-from PySide6.QtGui import QDesktopServices, QFont, QColor, QTextCharFormat, QSyntaxHighlighter
+from PySide6.QtGui import QFont, QColor, QTextCharFormat, QSyntaxHighlighter
 from PySide6.QtWidgets import (
     QFileDialog, QFileSystemModel, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPlainTextEdit, QPushButton,
-    QSplitter, QTabWidget, QTextBrowser, QTreeView, QVBoxLayout, QWidget,
+    QSplitter, QStackedWidget, QTabWidget, QTextBrowser, QTreeView, QVBoxLayout, QWidget,
 )
 
-from .core import TEXT_LIMIT
+from .core import TEXT_LIMIT, asset_path
 from .math_html import Math
 
 PALETTES = {
-    "Midnight": ("#0a0f1b", "#0e1524", "#131e31", "#1e2d46", "#e5eeff", "#91a4bf"),
-    "Dark": ("#15171c", "#1c1f25", "#252932", "#363c48", "#f1f3f8", "#a7afbe"),
-    "Light": ("#edf1f7", "#f7f9fd", "#ffffff", "#c8d3e2", "#182843", "#475c77"),
-    "Terminal": ("#0a100e", "#101914", "#15221b", "#294236", "#d6fae3", "#90bca0"),
+    "Midnight": ("#111419", "#15191f", "#1b2028", "#2a313b", "#edf1f7", "#a2acbc"),
+    "Dark": ("#18191b", "#1d1f22", "#242629", "#383b40", "#f2f2f3", "#aeb1b8"),
+    "Light": ("#f8f9fb", "#f0f2f6", "#ffffff", "#d0d6e0", "#172135", "#525f74"),
+    "Terminal": ("#101612", "#141c17", "#1a251e", "#2c3b31", "#e1f2e6", "#9db9a7"),
 }
+
+
+def accent_ink(color):
+    accent = QColor(color)
+    channels = [accent.redF(), accent.greenF(), accent.blueF()]
+    luminance = sum(weight * (value / 12.92 if value <= .04045 else ((value + .055) / 1.055) ** 2.4)
+                    for value, weight in zip(channels, (.2126, .7152, .0722)))
+    return "#0b1423" if luminance >= .185 else "#ffffff"
 
 
 def stylesheet(theme, accent, size):
     bg, panel, surface, line, light, muted = PALETTES.get(theme, PALETTES["Midnight"])
+    ink = accent_ink(accent)
+    small = max(11, size - 2)
+    variant = "light" if theme == "Light" else "dark"
+    chevron = asset_path(f"chevron-{variant}.png").as_posix()
+    close = asset_path(f"close-{variant}.png").as_posix()
     return f"""
-    QWidget {{background:{bg}; color:{light}; font-family:'Segoe UI','DejaVu Sans'; font-size:{size}px;}}
-    QWidget#rail, QWidget#side, QWidget#detail, QWidget#top, QWidget#composer {{background:{panel};}}
+    QWidget {{
+        background:{bg}; color:{light}; font-family:'Segoe UI','DejaVu Sans'; font-size:{size}px;
+    }}
+    QWidget#top, QWidget#side, QWidget#detail, QWidget#footer {{background:{panel};}}
+    QWidget#divider {{background:{line}; min-height:1px; max-height:1px;}}
     QLabel {{background:transparent;}}
-    QLabel#brand {{font-size:23px; font-weight:750;}}
-    QLabel#caption, QLabel#hint {{color:{muted}; font-size:{max(11,size-2)}px;}}
-    QLabel#caption {{font-weight:700; letter-spacing:1px;}}
-    QLabel#hero {{font-size:28px; font-weight:750;}}
-    QLabel#badge {{color:#87baff; background:#152e54; border-radius:7px; padding:2px 7px; font-weight:700;}}
-    QLabel#provider {{color:{accent}; font-weight:700; padding:4px 8px;}}
+    QLabel#brand {{font-size:{size + 3}px; font-weight:750;}}
+    QLabel#panelTitle, QLabel#chatTitle {{font-size:{size + 1}px; font-weight:700;}}
+    QLabel#welcomeTitle {{font-size:{size + 22}px; font-weight:730;}}
+    QLabel#hint, QLabel#caption, QLabel#status {{color:{muted}; font-size:{small}px;}}
+    QLabel#caption {{font-weight:650; letter-spacing:1px;}}
+    QLabel#status, QComboBox#providerSelect, QComboBox#modelSelect, QLineEdit#modelField {{
+        font-family:'Consolas','DejaVu Sans Mono'; font-size:{max(12, size - 1)}px;
+    }}
+    QLabel#badge {{color:#a9cbff; background:#203759; border-radius:5px; padding:3px 7px; font-weight:700;}}
+
     QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
-        background:{surface}; border:1px solid {line}; border-radius:7px; padding:6px 9px; min-height:20px;
+        background:{surface}; border:1px solid {line}; border-radius:6px;
+        padding:5px 8px; min-height:18px;
     }}
     QPushButton:hover, QComboBox:hover, QLineEdit:focus, QPlainTextEdit:focus {{border-color:{accent};}}
     QPushButton:pressed, QPushButton:checked {{background:{line};}}
     QPushButton:disabled {{color:{muted}; border-color:transparent;}}
-    QPushButton#primary {{background:{accent}; color:#0a1020; font-weight:750; padding:7px 16px;}}
-    QPushButton#primary:disabled {{background:{surface}; color:{muted};}}
-    QPushButton#railButton {{background:transparent; text-align:left; padding:9px 8px;}}
+    QPushButton#nav, QPushButton#icon, QPushButton#statusButton, QPushButton#quick {{
+        background:transparent; border-color:transparent; color:{muted};
+    }}
+    QPushButton#nav:hover, QPushButton#icon:hover, QPushButton#statusButton:hover,
+    QPushButton#quick:hover {{background:{surface}; color:{light};}}
+    QPushButton#nav:checked, QPushButton#icon:checked, QPushButton#statusButton:checked {{
+        background:{surface}; color:{light}; border-color:{line};
+    }}
+    QPushButton#nav:focus, QPushButton#icon:focus, QPushButton#statusButton:focus,
+    QPushButton#quick:focus {{border-color:{accent};}}
+    QPushButton#icon {{padding:5px 0;}}
+    QPushButton#icon::menu-indicator {{width:0; image:none;}}
+    QPushButton#statusButton {{padding:2px 7px; min-height:17px; font-size:{small}px;}}
+    QPushButton#quick {{background:{panel}; border-color:{line}; padding:5px 9px; font-size:{small}px;}}
+    QPushButton#primary {{background:{accent}; border-color:{accent}; color:{ink}; font-weight:700; padding:5px 12px;}}
+    QPushButton#primary:hover {{border-color:{light};}}
+    QPushButton#primary:disabled {{background:{surface}; color:{muted}; border-color:{line};}}
+    QComboBox#providerSelect, QComboBox#modelSelect {{background:{bg}; padding-right:16px;}}
+    QComboBox#modeSelect {{background:transparent; min-width:62px; color:{muted};}}
+    QComboBox::drop-down {{border:0; width:19px;}}
+    QComboBox::down-arrow {{image:url("{chevron}"); width:14px; height:14px;}}
+    QLineEdit#historySearch {{background:{bg}; padding:6px 9px;}}
+    QLineEdit#modelField {{background:transparent; border:0; padding:0;}}
+    QMenu {{background:{surface}; border:1px solid {line}; padding:4px;}}
+    QMenu::item {{padding:7px 16px; border-radius:4px;}}
+    QMenu::item:selected {{background:{line}; color:{light};}}
+    QMenu::separator {{height:1px; background:{line}; margin:4px;}}
+    QFrame#composer {{background:{surface}; border:1px solid {line}; border-radius:10px;}}
+    QFrame#composer QLabel {{background:transparent;}}
     QPlainTextEdit, QTextBrowser, QListWidget, QTreeView {{
-        background:{panel}; border:1px solid {line}; border-radius:7px; selection-background-color:{line};
+        background:{panel}; border:1px solid {line}; border-radius:6px; selection-background-color:{line};
     }}
     QTextBrowser#transcript {{background:{bg}; border:none;}}
-    QPlainTextEdit#input {{padding:5px;}}
+    QPlainTextEdit#input {{
+        background:transparent; border:none; border-radius:0; padding:1px 1px 1px 0;
+        font-family:'Consolas','DejaVu Sans Mono';
+    }}
+    QPlainTextEdit#editor, QPlainTextEdit#terminalOutput, QLineEdit#terminalCommand {{
+        font-family:'Consolas','DejaVu Sans Mono';
+    }}
+    QListWidget#conversationList {{border:none;}}
     QListWidget::item {{padding:7px;}}
+    QListWidget#conversationList::item {{border-radius:5px; margin:1px 0;}}
+    QListWidget#conversationList::item:hover {{background:{surface};}}
     QListWidget::item:selected, QTreeView::item:selected {{background:{line}; color:{light};}}
-    QSplitter::handle {{background:{line};}}
+    QSplitter::handle {{background:{panel};}}
+    QSplitter::handle:horizontal {{border-left:1px solid {line};}}
+    QSplitter::handle:vertical {{border-top:1px solid {line};}}
+    QSplitter::handle:hover {{background:{line};}}
     QTabWidget::pane {{border:1px solid {line};}}
     QTabBar::tab {{background:{panel}; color:{muted}; padding:8px 13px; border-bottom:2px solid {panel};}}
     QTabBar::tab:selected {{color:{light}; border-bottom-color:{accent};}}
-    QScrollBar:vertical {{background:{panel}; width:10px;}}
-    QScrollBar::handle:vertical {{background:{line}; min-height:24px; border-radius:5px;}}
+    QTabBar::close-button {{image:url("{close}"); width:15px; height:15px; border-radius:3px;}}
+    QTabBar::close-button:hover {{background:{line};}}
+    QScrollBar:vertical {{background:transparent; width:8px;}}
+    QScrollBar::handle:vertical {{background:{line}; min-height:24px; border-radius:4px;}}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{height:0;}}
     QProgressBar {{background:{panel}; border:1px solid {line}; text-align:center; border-radius:5px;}}
     QProgressBar::chunk {{background:{accent}; border-radius:4px;}}
@@ -108,14 +165,14 @@ class Input(QPlainTextEdit):
     def __init__(self):
         super().__init__()
         self.setObjectName("input")
-        self.setPlaceholderText("Message EthanAI…  /help for commands")
+        self.setPlaceholderText("Ask a question or paste code…")
         self.setTabChangesFocus(True)
         self.textChanged.connect(self.resize_input)
         self.resize_input()
 
     def resize_input(self):
         lines = max(self.document().blockCount(), self.document().lineCount())
-        self.setFixedHeight(max(48, min(152, (lines + 1) * self.fontMetrics().lineSpacing() + 12)))
+        self.setFixedHeight(max(43, min(164, (lines + 1) * self.fontMetrics().lineSpacing() + 8)))
 
     def keyPressEvent(self, event):
         if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
@@ -230,7 +287,7 @@ class Workspace(QWidget):
         for idx in (1, 2, 3):
             self.tree.hideColumn(idx)
         self.tree.doubleClicked.connect(self.open_index)
-        self.editor = QPlainTextEdit()
+        self.editor = QPlainTextEdit(objectName="editor")
         self.editor.setPlaceholderText("Open a UTF-8 file from the project tree.")
         mono(self.editor)
         self.highlight = Highlighter(self.editor.document())
@@ -239,12 +296,29 @@ class Workspace(QWidget):
         split.addWidget(self.tree)
         split.addWidget(self.editor)
         split.setSizes([230, 650])
+        self.pages = QStackedWidget()
+        empty = QWidget()
+        welcome = QVBoxLayout(empty)
+        welcome.setContentsMargins(46, 12, 46, 12)
+        welcome.setSpacing(12)
+        welcome.addStretch(4)
+        welcome.addWidget(label("Workspace", "welcomeTitle"))
+        welcome.addWidget(button("Open folder", self.choose, "primary"), alignment=Qt.AlignmentFlag.AlignLeft)
+        welcome.addStretch(6)
+        self.pages.addWidget(empty)
+
+        opened = QWidget()
+        content = QVBoxLayout(opened)
+        content.setContentsMargins(12, 10, 12, 10)
+        content.addLayout(row(button("Open folder", self.choose, "nav"), button("New file", self.create, "nav"),
+                              button("Rename", self.rename, "nav"), button("Find text", self.search, "nav"),
+                              None, button("Save", self.save, "primary")))
+        content.addWidget(self.location)
+        content.addWidget(split, 1)
+        self.pages.addWidget(opened)
         layout = QVBoxLayout(self)
-        layout.addLayout(row(button("Open folder", self.choose), button("New file", self.create),
-                             button("Rename", self.rename), button("Find text", self.search),
-                             None, button("Save", self.save, "primary")))
-        layout.addWidget(self.location)
-        layout.addWidget(split, 1)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.pages)
 
     def ask_discard(self):
         return not self.editor.document().isModified() or QMessageBox.question(
@@ -264,6 +338,7 @@ class Workspace(QWidget):
         self.path = None
         self.editor.clear()
         self.tree.setRootIndex(self.model.setRootPath(str(root)))
+        self.pages.setCurrentIndex(1)
         self.location.setText(str(root))
         self.changed.emit(str(root))
 
@@ -424,11 +499,11 @@ class TerminalSession(QWidget):
         self.process.readyReadStandardOutput.connect(self.read_output)
         self.process.finished.connect(self.finished)
         self.process.errorOccurred.connect(self.error)
-        self.output = QPlainTextEdit(readOnly=True)
+        self.output = QPlainTextEdit(readOnly=True, objectName="terminalOutput")
         self.output.setMaximumBlockCount(3000)
         mono(self.output, 10)
         from PySide6.QtWidgets import QLineEdit
-        self.command = QLineEdit()
+        self.command = QLineEdit(objectName="terminalCommand")
         self.command.setPlaceholderText(f"Enter a {kind} command")
         self.command.returnPressed.connect(self.run)
         self.command.installEventFilter(self)
