@@ -354,9 +354,9 @@ def storage(directory, targets=()):
     return {"total": total, "reclaim": reclaim if valid and targets == matched else None, "disk": free_disk(directory)}
 
 
-def official_library():
+def official_library(query=""):
     with session() as client:
-        response = client.get(f"{CLOUD}/search", timeout=(5, 12))
+        response = client.get(f"{CLOUD}/search", params={"q": query} if query else None, timeout=(5, 12))
         response.raise_for_status()
     models = {}
     for chunk in re.split(r"(?=<a[^>]+href=[\"']/library/)", response.text)[1:]:
@@ -371,7 +371,7 @@ def official_library():
                          "reasoning" if "thinking" in caps or re.search(r"reason", summary, re.I) else "general"))
         variants = tuple(dict.fromkeys(re.findall(r">\s*(\d+(?:\.\d+)?[bm])\s*<", block, re.I)))
         models[name_match[1]] = (summary, caps, *variants)
-    if not models:
+    if not models and not query:
         raise ValueError("The Ollama library returned no readable listings.")
     return models
 

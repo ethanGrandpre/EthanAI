@@ -4,7 +4,7 @@ from pathlib import Path
 
 import psutil
 import requests
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
@@ -29,6 +29,7 @@ class Models(QDialog):
         self.setWindowTitle("EthanAI · Model manager")
         self.resize(870, 570)
         self.catalog = dict(SEED_MODELS)
+        self.catalog_queries = set()
         self.queue = deque()
         self.current = None
         self.last_failed = ""
@@ -66,10 +67,13 @@ class Models(QDialog):
         layout = QVBoxLayout(page)
         self.query = QLineEdit(placeholderText="Search model library")
         self.query.textChanged.connect(self.render_catalog)
+        self.search_timer = QTimer(self, singleShot=True, interval=450)
+        self.search_timer.timeout.connect(self.refresh_catalog)
+        self.query.textChanged.connect(self.query_changed)
         self.filter = QComboBox()
         self.filter.addItems(["All", "Coding", "Reasoning", "Vision", "General", "Unrestricted", "Up to 4B", "Over 4B"])
         self.filter.currentIndexChanged.connect(self.render_catalog)
-        layout.addLayout(row(self.query, self.filter, button("Refresh official library", self.refresh_catalog)))
+        layout.addLayout(row(self.query, self.filter, button("Search official library", self.refresh_catalog)))
         self.discover = QListWidget()
         self.discover.currentItemChanged.connect(self.pick_catalog)
         layout.addWidget(self.discover, 1)
@@ -83,16 +87,26 @@ class Models(QDialog):
         layout.addWidget(self.info)
         self.tabs.addTab(page, "Discover")
 
-    def refresh_catalog(self):
-        self.note.setText("Loading the official Ollama library…")
-        self.job(lambda stop, emit: official_library(), self.catalog_loaded)
+    def query_changed(self, text):
+        if len(text.strip()) >= 2 and text.strip().casefold() not in self.catalog_queries:
+            self.search_timer.start()
+        else:
+            self.search_timer.stop()
 
-    def catalog_loaded(self, result):
+    def refresh_catalog(self):
+        query = self.query.text().strip()
+        self.note.setText("Loading the official Ollama library…")
+        self.job(lambda stop, emit: official_library(query), lambda result: self.catalog_loaded(query, result))
+
+    def catalog_loaded(self, query, result):
+        self.catalog_queries.add(query.casefold())
         for name, values in result.items():
             if name in self.catalog and len(values) < 3:
                 values = values[:2] + self.catalog[name][2:]
             self.catalog[name] = values
-        self.note.setText(f"Official library · {len(self.catalog)} model families")
+        if self.query.text().strip() == query:
+            count = f"{len(result)} official matches" if query else f"{len(result)} official listings"
+            self.note.setText(f"Ollama library · {count}")
         self.render_catalog()
 
     def draw_model(self, target, name, info):

@@ -24,8 +24,10 @@ def main():
     else:
         raise RuntimeError("Ollama did not start.")
 
-    models = official_library()
-    assert "gemma3" in models or "qwen3" in models, "Official catalog has no expected model families."
+    featured = official_library()
+    models = official_library("gemma3")
+    assert "gemma3" in models, f"Official search did not return Gemma 3: {list(models)[:30]}"
+    print(f"Official library returned {len(featured)} featured entries and {len(models)} Gemma 3 search entries.", flush=True)
     manifest = model_manifest(MODEL)
     required = download_size(manifest, directory)
     assert required and required > 0, "The clean store should need a download."
