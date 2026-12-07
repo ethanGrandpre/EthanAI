@@ -1,0 +1,236 @@
+import hashlib
+import re
+from pathlib import Path
+from urllib.parse import urlparse
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QInputDialog, QLineEdit, QMessageBox, QPlainTextEdit, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
+)
+from PySide6.QtGui import QColor
+
+from . import REPOSITORY, VERSION
+from .core import DEFAULTS, data_path, is_true, setting
+from .services import Cancelled, Ollama, credential, session, version_tuple
+from .widgets import PALETTES, button, label, row
+
+
+class Preferences(QDialog):
+    def __init__(self, pref, parent):
+        super().__init__(parent)
+        self.setWindowTitle("EthanAI · Settings")
+        self.resize(640, 580)
+        self.pref = pref
+        self.fields = {}
+        layout = QVBoxLayout(self)
+        layout.addWidget(label("Settings", "hero"))
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+        form = self.page(tabs, "Inference")
+        self.add(form, "provider", "Inference location", ["LOCAL", "CLOUD", "REMOTE"])
+        self.add(form, "remote", "Remote Ollama URL", tip="Use HTTPS for authenticated remote servers.")
+        self.cloud_token = self.token(form, "Ollama cloud API key")
+        self.remote_token = self.token(form, "Remote API key")
+        self.add(form, "model_LOCAL", "Default local model")
+        self.add(form, "model_CLOUD", "Default cloud model")
+        self.add(form, "model_REMOTE", "Default remote model")
+        self.add(form, "system", "System prompt", "text")
+        form = self.page(tabs, "Generation")
+        for key, title, tip in [
+            ("temperature", "Temperature", "Higher values favor more varied sampling; 0 is most deterministic."),
+            ("top_p", "Top P", "Sampling probability mass, between 0 and 1."),
+            ("top_k", "Top K", "Maximum candidate tokens considered per step. 0 uses Ollama defaults."),
+            ("context", "Context window", "Maximum context tokens requested from Ollama. Model limits still apply."),
+            ("output", "Maximum output tokens", "Generation cap in tokens."),
+            ("seed", "Seed", "Use -1 for an unspecified seed."),
+            ("gpu", "GPU layers", "Use -1 for Ollama’s default offloading, or 0 for CPU."),
+            ("keepalive", "Keep alive", "Duration such as 30s, 5m, or 0 to unload after a request."),
+        ]:
+            self.add(form, key, title, tip=tip)
+        self.add(form, "stream", "Stream responses", "check")
+        form = self.page(tabs, "Appearance & data")
+        self.add(form, "theme", "Theme", list(PALETTES))
+        self.add(form, "accent", "Accent color")
+        form.addRow("", button("Pick accent color", self.color))
+        self.add(form, "font", "UI font size (px)")
+        self.add(form, "storage", "Conversation storage folder")
+        form.addRow("", button("Browse conversation storage", self.storage_folder))
+        self.add(form, "models_dir", "Ollama models folder override")
+        form.addRow("", button("Browse Ollama model folder", self.models_folder))
+        self.add(form, "memory", "Include persistent memory in prompts", "check")
+        self.add(form, "updates", "Check GitHub for updates on launch", "check")
+        form = self.page(tabs, "Workspace")
+        self.add(form, "agent_reads", "Allow the active editor file in local Agent requests", "check",
+                 "Remote and cloud requests always ask before including the active file.")
+        self.add(form, "agent_iterations", "Maximum proposed file changes per request")
+        self.add(form, "agent_timeout", "Agent response timeout (seconds)")
+        form.addRow(label("Agent proposals are reviewed before you apply them. Run commands in the terminal.", "hint", True))
+        controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        controls.accepted.connect(self.save)
+        controls.rejected.connect(self.reject)
+        layout.addLayout(row(button("Reset defaults", self.reset), None, controls))
+        self.fill()
+
+    def page(self, tabs, name):
+        body = QWidget()
+        form = QFormLayout(body)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        form.setContentsMargins(14, 14, 14, 14)
+        form.setHorizontalSpacing(20)
+        form.setVerticalSpacing(12)
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setWidget(body)
+        tabs.addTab(scroll, name)
+        return form
+
+    def add(self, form, key, title, kind=None, tip=""):
+        if isinstance(kind, list):
+            widget = QComboBox()
+            widget.addItems(kind)
+        elif kind == "check":
+            widget = QCheckBox()
+        elif kind == "text":
+            widget = QPlainTextEdit()
+            widget.setMaximumHeight(100)
+        else:
+            widget = QLineEdit()
+        widget.setToolTip(tip)
+        self.fields[key] = widget
+        form.addRow(title, widget)
+
+    def token(self, form, title):
+        edit = QLineEdit(placeholderText="Leave blank to keep the saved credential")
+        edit.setEchoMode(QLineEdit.EchoMode.Password)
+        clear = QCheckBox("Remove saved key")
+        form.addRow(title, edit)
+        form.addRow("", clear)
+        return edit, clear
+
+    def fill(self, defaults=False):
+        for key, widget in self.fields.items():
+            value = DEFAULTS[key] if defaults else setting(self.pref, key)
+            if isinstance(widget, QComboBox):
+                widget.setCurrentText(value)
+            elif isinstance(widget, QCheckBox):
+                widget.setChecked(is_true(value))
+            elif isinstance(widget, QPlainTextEdit):
+                widget.setPlainText(value)
+            else:
+                widget.setText(value)
+
+    def reset(self):
+        self.fill(True)
+
+    def color(self):
+        field = self.fields["accent"]
+        color = QColorDialog.getColor(QColor(field.text()), self, "Select accent color")
+        if color.isValid():
+            field.setText(color.name())
+
+    def browse(self, key):
+        field = self.fields[key]
+        directory = QFileDialog.getExistingDirectory(self, "Select folder", field.text() or str(data_path()))
+        if directory:
+            field.setText(directory)
+
+    def storage_folder(self):
+        self.browse("storage")
+
+    def models_folder(self):
+        self.browse("models_dir")
+
+    def save(self):
+        data = {}
+        for key, widget in self.fields.items():
+            if isinstance(widget, QComboBox):
+                data[key] = widget.currentText()
+            elif isinstance(widget, QCheckBox):
+                data[key] = str(widget.isChecked()).lower()
+            elif isinstance(widget, QPlainTextEdit):
+                data[key] = widget.toPlainText()
+            else:
+                data[key] = widget.text().strip()
+        try:
+            bounds = {"temperature": (0, 2), "top_p": (0, 1), "top_k": (0, 1000),
+                      "context": (512, 1048576), "output": (1, 1048576), "gpu": (-1, 4096),
+                      "seed": (-1, 2**31 - 1), "font": (11, 23), "agent_timeout": (10, 900),
+                      "agent_iterations": (1, 10)}
+            for key, (low, high) in bounds.items():
+                converter = float if key in {"temperature", "top_p"} else int
+                try:
+                    valid = low <= converter(data[key]) <= high
+                except ValueError:
+                    valid = False
+                if not valid:
+                    raise ValueError(f"{key.replace('_', ' ').title()} must be between {low} and {high}.")
+            if int(data["output"]) >= int(data["context"]):
+                raise ValueError("Maximum output tokens must be below the context window.")
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", data["accent"]):
+                raise ValueError("Accent color must be a six-digit hex color.")
+            if not re.fullmatch(r"0|-?\d+(?:ms|s|m|h)", data["keepalive"]):
+                raise ValueError("Enter a keep-alive such as 0, 30s, or 5m.")
+            if data["provider"] == "REMOTE" or data["remote"] != DEFAULTS["remote"]:
+                Ollama(data["remote"], self.remote_token[0].text())
+            if data["storage"]:
+                from .core import Store
+                Store(Path(data["storage"]))
+            for target, (field, clear) in (("cloud", self.cloud_token),
+                                            ("remote/" + data["remote"].rstrip("/"), self.remote_token)):
+                if clear.isChecked() or field.text().strip():
+                    credential(target, "" if clear.isChecked() else field.text().strip())
+            for key, value in data.items():
+                self.pref.setValue(key, value)
+            self.pref.sync()
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Settings", str(error))
+            return
+        self.accept()
+
+
+def latest_release(stop, emit):
+    with session() as client:
+        response = client.get(f"https://api.github.com/repos/{REPOSITORY}/releases/latest", timeout=(5, 15),
+                              headers={"Accept": "application/vnd.github+json"})
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        release = response.json()
+    return release if version_tuple(release["tag_name"]) > version_tuple(VERSION) else None
+
+
+def verify_update(release, stop, emit):
+    assets = {asset["name"]: asset for asset in release.get("assets", [])}
+    filenames = ("EthanAI-Setup.exe", "SHA256SUMS.txt")
+    prefix = f"https://github.com/{REPOSITORY}/releases/download/"
+    urls = []
+    for filename in filenames:
+        url = assets.get(filename, {}).get("browser_download_url", "")
+        if not url.startswith(prefix) or not url.endswith("/" + filename):
+            raise ValueError(f"Release is missing a verified download URL for {filename}.")
+        urls.append(url)
+    folder = data_path() / "updates"
+    folder.mkdir(parents=True, exist_ok=True)
+    download = folder / f"EthanAI-{release['tag_name']}-Setup.exe"
+    partial = download.with_suffix(".partial")
+    with session() as client:
+        checksum = client.get(urls[1], timeout=(5, 15))
+        checksum.raise_for_status()
+        expected = re.search(r"(?im)^([a-f0-9]{64})[ \t]+\*?EthanAI-Setup\.exe\s*$", checksum.text)
+        if not expected:
+            raise ValueError("The release checksum for the installer is missing.")
+        digest = hashlib.sha256()
+        try:
+            with client.get(urls[0], timeout=(5, 30), stream=True) as response, partial.open("wb") as file:
+                response.raise_for_status()
+                for chunk in response.iter_content(chunk_size=256 * 1024):
+                    if stop.is_set():
+                        raise Cancelled()
+                    digest.update(chunk)
+                    file.write(chunk)
+            if digest.hexdigest().casefold() != expected[1].casefold():
+                raise ValueError("Installer SHA-256 did not match the published checksum.")
+            partial.replace(download)
+        finally:
+            partial.unlink(missing_ok=True)
+    return download

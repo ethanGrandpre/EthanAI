@@ -1,0 +1,89 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements-build.txt
+      - name: Install and test
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python -m pip install -r requirements-build.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:ETHANAI_TEST_DATA = Join-Path $env:RUNNER_TEMP "ethanai-source"
+          .venv\Scripts\python -m unittest discover -s tests -v
+      - name: Install Inno Setup
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Build and package
+        run: cmd /c build.bat
+      - name: Verify portable and installer
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $portable = Join-Path $env:RUNNER_TEMP "ethanai-portable"
+          Expand-Archive release/EthanAI-Portable.zip $portable
+          $env:ETHANAI_TEST_DATA = Join-Path $env:RUNNER_TEMP "ethanai-check"
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $exe = Join-Path $portable "EthanAI/EthanAI.exe"
+          $smoke = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "Portable startup failed: $($smoke.ExitCode)" }
+          $installed = Join-Path $env:RUNNER_TEMP "ethanai-installed"
+          $setup = Start-Process -FilePath "release/EthanAI-Setup.exe" -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$installed`"") -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installation failed: $($setup.ExitCode)" }
+          $smoke = Start-Process -FilePath (Join-Path $installed "EthanAI.exe") -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "Installed startup failed: $($smoke.ExitCode)" }
+          $uninstall = Start-Process -FilePath (Join-Path $installed "unins000.exe") -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstall failed: $($uninstall.ExitCode)" }
+          if (!(Test-Path (Join-Path $env:ETHANAI_TEST_DATA "conversations.sqlite3"))) { throw "Application data was not preserved." }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EthanAI-Windows-x64
+          path: release/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EthanAI-Executable
+          path: dist/EthanAI/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: EthanAI-Windows-x64
+          path: release
+      - name: Publish verified tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = python -c "from ethanai import VERSION; print(VERSION)"
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag must match application version." }
+          gh release create $env:GITHUB_REF_NAME release/EthanAI-Setup.exe release/EthanAI-Portable.zip release/SHA256SUMS.txt --verify-tag --title "EthanAI v$version" --generate-notes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -1,0 +1,509 @@
+import difflib
+import html
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+import markdown
+from pygments.formatters import HtmlFormatter
+from PySide6.QtCore import QEvent, QProcess, Qt, Signal
+from PySide6.QtGui import QDesktopServices, QFont, QColor, QTextCharFormat, QSyntaxHighlighter
+from PySide6.QtWidgets import (
+    QFileDialog, QFileSystemModel, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPlainTextEdit, QPushButton,
+    QSplitter, QTabWidget, QTextBrowser, QTreeView, QVBoxLayout, QWidget,
+)
+
+from .core import TEXT_LIMIT
+
+PALETTES = {
+    "Midnight": ("#0a0f1b", "#0e1524", "#131e31", "#1e2d46", "#e5eeff", "#91a4bf"),
+    "Dark": ("#15171c", "#1c1f25", "#252932", "#363c48", "#f1f3f8", "#a7afbe"),
+    "Light": ("#edf1f7", "#f7f9fd", "#ffffff", "#c8d3e2", "#182843", "#475c77"),
+    "Terminal": ("#0a100e", "#101914", "#15221b", "#294236", "#d6fae3", "#90bca0"),
+}
+
+
+def stylesheet(theme, accent, size):
+    bg, panel, surface, line, light, muted = PALETTES.get(theme, PALETTES["Midnight"])
+    return f"""
+    QWidget {{background:{bg}; color:{light}; font-family:'Segoe UI','DejaVu Sans'; font-size:{size}px;}}
+    QWidget#rail, QWidget#side, QWidget#detail, QWidget#top, QWidget#composer {{background:{panel};}}
+    QLabel {{background:transparent;}}
+    QLabel#brand {{font-size:23px; font-weight:750;}}
+    QLabel#caption, QLabel#hint {{color:{muted}; font-size:{max(11,size-2)}px;}}
+    QLabel#caption {{font-weight:700; letter-spacing:1px;}}
+    QLabel#hero {{font-size:28px; font-weight:750;}}
+    QLabel#badge {{color:#87baff; background:#152e54; border-radius:7px; padding:2px 7px; font-weight:700;}}
+    QLabel#provider {{color:{accent}; font-weight:700; padding:4px 8px;}}
+    QPushButton, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {{
+        background:{surface}; border:1px solid {line}; border-radius:7px; padding:6px 9px; min-height:20px;
+    }}
+    QPushButton:hover, QComboBox:hover, QLineEdit:focus, QPlainTextEdit:focus {{border-color:{accent};}}
+    QPushButton:pressed, QPushButton:checked {{background:{line};}}
+    QPushButton:disabled {{color:{muted}; border-color:transparent;}}
+    QPushButton#primary {{background:{accent}; color:#0a1020; font-weight:750; padding:7px 16px;}}
+    QPushButton#primary:disabled {{background:{surface}; color:{muted};}}
+    QPushButton#railButton {{background:transparent; text-align:left; padding:9px 8px;}}
+    QPlainTextEdit, QTextBrowser, QListWidget, QTreeView {{
+        background:{panel}; border:1px solid {line}; border-radius:7px; selection-background-color:{line};
+    }}
+    QTextBrowser#transcript {{background:{bg}; border:none;}}
+    QPlainTextEdit#input {{padding:5px;}}
+    QListWidget::item {{padding:7px;}}
+    QListWidget::item:selected, QTreeView::item:selected {{background:{line}; color:{light};}}
+    QSplitter::handle {{background:{line};}}
+    QTabWidget::pane {{border:1px solid {line};}}
+    QTabBar::tab {{background:{panel}; color:{muted}; padding:8px 13px; border-bottom:2px solid {panel};}}
+    QTabBar::tab:selected {{color:{light}; border-bottom-color:{accent};}}
+    QScrollBar:vertical {{background:{panel}; width:10px;}}
+    QScrollBar::handle:vertical {{background:{line}; min-height:24px; border-radius:5px;}}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{height:0;}}
+    QProgressBar {{background:{panel}; border:1px solid {line}; text-align:center; border-radius:5px;}}
+    QProgressBar::chunk {{background:{accent}; border-radius:4px;}}
+    """
+
+
+def button(title, callback=None, name=None):
+    widget = QPushButton(title)
+    if callback:
+        widget.clicked.connect(callback)
+    if name:
+        widget.setObjectName(name)
+    return widget
+
+
+def label(text, name=None, wrap=False):
+    widget = QLabel(text)
+    if name:
+        widget.setObjectName(name)
+    widget.setWordWrap(wrap)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    return widget
+
+
+def row(*widgets):
+    layout = QHBoxLayout()
+    layout.setSpacing(7)
+    for widget in widgets:
+        if widget is None:
+            layout.addStretch()
+        else:
+            layout.addWidget(widget)
+    return layout
+
+
+def mono(widget, size=11):
+    font = QFont("Consolas" if os.name == "nt" else "DejaVu Sans Mono", size)
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    widget.setFont(font)
+
+
+class Input(QPlainTextEdit):
+    submit = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("input")
+        self.setPlaceholderText("Message EthanAI…  /help for commands")
+        self.setTabChangesFocus(True)
+        self.textChanged.connect(self.resize_input)
+        self.resize_input()
+
+    def resize_input(self):
+        lines = max(self.document().blockCount(), self.document().lineCount())
+        self.setFixedHeight(max(48, min(152, (lines + 1) * self.fontMetrics().lineSpacing() + 12)))
+
+    def keyPressEvent(self, event):
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.submit.emit()
+            return
+        super().keyPressEvent(event)
+
+
+def markdown_html(value):
+    # Escape raw HTML and embedded images. Qt otherwise resolves document resources.
+    value = re.sub(r"!\[([^\]]*)\]\([^\n]*?\)", r"[Image: \1]", value)
+    value = re.sub(r"(?<!\\)\$\$([\s\S]+?)\$\$|(?<![\\\w])\$([^\n$]+?)\$",
+                   lambda m: "`" + (m[1] or m[2]).strip().replace("\n", " ") + "`", value)
+    from markdown.extensions import Extension
+
+    class SafeHTML(Extension):
+        def extendMarkdown(self, md):
+            md.preprocessors.deregister("html_block")
+            md.inlinePatterns.deregister("html")
+            md.inlinePatterns.deregister("image_link")
+            md.inlinePatterns.deregister("image_reference")
+
+    result = markdown.markdown(value, extensions=[SafeHTML(), "fenced_code", "tables", "codehilite"],
+                               extension_configs={"codehilite": {"guess_lang": False, "noclasses": True,
+                                                                 "pygments_style": "monokai"}})
+    return re.sub(r"(?i)<img\b[^>]*>", "", result)
+
+
+def secure_file(root, value, allow_missing=False):
+    root = root.resolve(strict=True)
+    raw = Path(value)
+    if raw.is_absolute() or any(part in {"..", ".git", ".ssh", ".aws", ".venv"} or
+                              part.lower().startswith(".env") or ":" in part for part in raw.parts):
+        raise ValueError("Choose a regular project path inside the workspace.")
+    unresolved = root / raw
+    for parent in (unresolved, *unresolved.parents):
+        if parent == root:
+            break
+        if parent.is_symlink() or getattr(parent, "is_junction", lambda: False)():
+            raise ValueError("Linked workspace paths are not supported.")
+    path = unresolved.resolve(strict=not allow_missing)
+    if path == root or not path.is_relative_to(root):
+        raise ValueError("The file is outside the workspace.")
+    if path.exists() and not path.is_file():
+        raise ValueError("Choose a regular file.")
+    return path
+
+
+def read_project(path):
+    if path.stat().st_size > TEXT_LIMIT:
+        raise ValueError("Editor files are limited to 256 KiB.")
+    content = path.read_bytes().decode("utf-8")
+    if "\x00" in content:
+        raise ValueError("Choose a UTF-8 source or text file.")
+    return content
+
+
+def atomic_write(path, text):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(text.encode("utf-8"))
+            if path.exists():
+                shutil.copymode(path, temporary)
+        except OSError:
+            handle.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class Highlighter(QSyntaxHighlighter):
+    def __init__(self, document):
+        super().__init__(document)
+        self.rules = []
+        for pattern, color in [
+            (r"\b(def|class|function|return|let|const|var|if|else|for|while|in|import|from|async|await|new|throw|try|catch|with|public|private|struct|fn|use|true|false|None|null)\b", "#8faaff"),
+            (r"\b\d+(?:\.\d+)?\b", "#d2a0fa"),
+            (r"\"[^\"\n]*\"|'[^'\n]*'", "#91d5a5"),
+            (r"(?:#|//).*?$", "#7894ac"),
+        ]:
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(color))
+            self.rules.append((re.compile(pattern), fmt))
+
+    def highlightBlock(self, text):
+        for pattern, fmt in self.rules:
+            for match in pattern.finditer(text):
+                self.setFormat(match.start(), len(match[0]), fmt)
+
+
+class Workspace(QWidget):
+    changed = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.root = None
+        self.path = None
+        self.model = QFileSystemModel()
+        self.tree = QTreeView()
+        self.tree.setModel(self.model)
+        for idx in (1, 2, 3):
+            self.tree.hideColumn(idx)
+        self.tree.doubleClicked.connect(self.open_index)
+        self.editor = QPlainTextEdit()
+        self.editor.setPlaceholderText("Open a UTF-8 file from the project tree.")
+        mono(self.editor)
+        self.highlight = Highlighter(self.editor.document())
+        self.location = label("No workspace open", "hint", True)
+        split = QSplitter()
+        split.addWidget(self.tree)
+        split.addWidget(self.editor)
+        split.setSizes([230, 650])
+        layout = QVBoxLayout(self)
+        layout.addLayout(row(button("Open folder", self.choose), button("New file", self.create),
+                             button("Rename", self.rename), button("Find text", self.search),
+                             None, button("Save", self.save, "primary")))
+        layout.addWidget(self.location)
+        layout.addWidget(split, 1)
+
+    def ask_discard(self):
+        return not self.editor.document().isModified() or QMessageBox.question(
+            self, "Discard edits", "Discard unsaved editor changes?"
+        ) == QMessageBox.StandardButton.Yes
+
+    def choose(self):
+        folder = QFileDialog.getExistingDirectory(self, "Open project directory", str(self.root or Path.home()))
+        if folder and self.ask_discard():
+            self.set_root(folder)
+
+    def set_root(self, folder):
+        root = Path(folder).resolve()
+        if not root.is_dir():
+            return
+        self.root = root
+        self.path = None
+        self.editor.clear()
+        self.tree.setRootIndex(self.model.setRootPath(str(root)))
+        self.location.setText(str(root))
+        self.changed.emit(str(root))
+
+    def open_index(self, index):
+        if not self.root or self.model.isDir(index) or not self.ask_discard():
+            return
+        try:
+            file = Path(self.model.filePath(index))
+            self.open_file(file.relative_to(self.root))
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Open file", str(error))
+
+    def open_file(self, relative):
+        path = secure_file(self.root, relative)
+        self.editor.setPlainText(read_project(path))
+        self.editor.document().setModified(False)
+        self.path = path
+        self.location.setText(str(path.relative_to(self.root)))
+
+    def save(self):
+        if self.path is None:
+            return
+        try:
+            path = secure_file(self.root, self.path.relative_to(self.root))
+            atomic_write(path, self.editor.toPlainText())
+            self.editor.document().setModified(False)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Save file", str(error))
+
+    def create(self):
+        if not self.root:
+            self.choose()
+        if not self.root or not self.ask_discard():
+            return
+        name, ok = QInputDialog.getText(self, "New project file", "Relative file path")
+        if not ok or not name.strip():
+            return
+        try:
+            path = secure_file(self.root, name.strip(), allow_missing=True)
+            with path.open("x", encoding="utf-8"):
+                pass
+            self.open_file(path.relative_to(self.root))
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "New file", str(error))
+
+    def rename(self):
+        if self.path is None or not self.ask_discard():
+            return
+        name, ok = QInputDialog.getText(self, "Rename project file", "New relative file path",
+                                        text=str(self.path.relative_to(self.root)))
+        if not ok or not name.strip():
+            return
+        try:
+            old = secure_file(self.root, self.path.relative_to(self.root))
+            new = secure_file(self.root, name.strip(), allow_missing=True)
+            if new.exists():
+                raise ValueError("That file already exists.")
+            old.rename(new)
+            self.open_file(new.relative_to(self.root))
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Rename file", str(error))
+
+    def search(self):
+        if not self.root:
+            return
+        term, ok = QInputDialog.getText(self, "Find in workspace", "Text to find")
+        if not ok or not term:
+            return
+        from .services import Job
+
+        root = self.root
+
+        def scan(stop, emit):
+            matches = []
+            for directory, folders, files in os.walk(root):
+                folders[:] = [f for f in folders if not f.startswith(".") and f not in {"node_modules", "dist", "build"}]
+                for filename in files:
+                    if stop.is_set() or len(matches) >= 100:
+                        return matches
+                    try:
+                        path = Path(directory, filename).relative_to(root)
+                        source = read_project(secure_file(root, path))
+                    except (OSError, ValueError):
+                        continue
+                    for number, line in enumerate(source.splitlines(), 1):
+                        if term.casefold() in line.casefold():
+                            matches.append(f"{path}:{number}  {line.strip()[:140]}")
+                            if len(matches) >= 100:
+                                return matches
+            return matches
+
+        job = Job(scan, self)
+        job.done.connect(lambda matches: QMessageBox.information(self, "Workspace search", "\n".join(matches) or "No matches found."))
+        job.failed.connect(lambda error: QMessageBox.warning(self, "Workspace search", error))
+        job.settled.connect(job.deleteLater)
+        job.start()
+
+
+class Terminal(QWidget):
+    activity = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.directory = str(Path.home())
+        self.tabs = QTabWidget()
+        self.tabs.setTabsClosable(True)
+        self.tabs.tabCloseRequested.connect(self.close_tab)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(5, 4, 5, 5)
+        layout.addLayout(row(label("TERMINAL", "caption"), None, button("PowerShell +", lambda: self.add_session("PowerShell")),
+                             button("CMD +", lambda: self.add_session("CMD")), button("Folder", self.choose_directory)))
+        layout.addWidget(self.tabs, 1)
+        self.add_session("PowerShell" if os.name == "nt" else "Shell")
+
+    def choose_directory(self):
+        directory = QFileDialog.getExistingDirectory(self, "Terminal starting directory", self.directory)
+        if directory:
+            self.set_directory(directory)
+
+    def set_directory(self, directory):
+        self.directory = directory
+        for index in range(self.tabs.count()):
+            self.tabs.widget(index).set_directory(directory)
+
+    def add_session(self, kind):
+        session = TerminalSession(kind, self.directory)
+        session.activity.connect(self.activity)
+        self.tabs.setCurrentIndex(self.tabs.addTab(session, kind))
+        return session
+
+    def close_tab(self, index):
+        session = self.tabs.widget(index)
+        session.stop()
+        self.tabs.removeTab(index)
+        if session.process.state() == QProcess.ProcessState.NotRunning:
+            session.deleteLater()
+        else:
+            session.process.finished.connect(session.deleteLater)
+
+    def stop_all(self):
+        for index in range(self.tabs.count()):
+            self.tabs.widget(index).stop()
+
+
+class TerminalSession(QWidget):
+    activity = Signal(str)
+
+    def __init__(self, kind, directory):
+        super().__init__()
+        self.kind = kind
+        self.history = []
+        self.history_index = 0
+        self.process = QProcess(self)
+        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self.read_output)
+        self.process.finished.connect(self.finished)
+        self.process.errorOccurred.connect(self.error)
+        self.output = QPlainTextEdit(readOnly=True)
+        self.output.setMaximumBlockCount(3000)
+        mono(self.output, 10)
+        from PySide6.QtWidgets import QLineEdit
+        self.command = QLineEdit()
+        self.command.setPlaceholderText(f"Enter a {kind} command")
+        self.command.returnPressed.connect(self.run)
+        self.command.installEventFilter(self)
+        mono(self.command, 10)
+        self.cwd_label = label("", "hint")
+        self.set_directory(directory)
+        self.run_button = button("Run", self.run)
+        self.stop_button = button("Stop", self.stop)
+        self.stop_button.setEnabled(False)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(5, 5, 5, 5)
+        layout.addWidget(self.cwd_label)
+        layout.addWidget(self.output, 1)
+        controls = row(self.command, self.run_button, self.stop_button)
+        controls.setStretch(0, 1)
+        layout.addLayout(controls)
+
+    def set_directory(self, directory):
+        self.directory = directory
+        self.cwd_label.setText(directory)
+
+    def eventFilter(self, target, event):
+        if target == self.command and event.type() == QEvent.Type.KeyPress and event.key() in {Qt.Key.Key_Up, Qt.Key.Key_Down}:
+            step = -1 if event.key() == Qt.Key.Key_Up else 1
+            self.history_index = min(len(self.history), max(0, self.history_index + step))
+            self.command.setText(self.history[self.history_index] if self.history_index < len(self.history) else "")
+            return True
+        return super().eventFilter(target, event)
+
+    def run(self):
+        text = self.command.text().strip()
+        if not text or self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.history.append(text)
+        self.history_index = len(self.history)
+        self.command.clear()
+        self.output.appendPlainText(f"\n› {text}\n")
+        self.process.setWorkingDirectory(self.directory)
+        self.run_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.activity.emit(f"{self.kind} command started")
+        if os.name != "nt":
+            self.process.start("/bin/sh", ["-c", text])
+        elif self.kind == "CMD":
+            cmd = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe")
+            self.process.setNativeArguments("/d /s /c \"" + text + "\"")
+            self.process.start(cmd, [])
+        else:
+            self.process.start("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", text])
+
+    def read_output(self):
+        import locale
+        from PySide6.QtGui import QTextCursor
+        data = bytes(self.process.readAllStandardOutput())
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode("oem" if os.name == "nt" and self.kind == "CMD" else locale.getpreferredencoding(False),
+                               errors="replace")
+        self.output.moveCursor(QTextCursor.MoveOperation.End)
+        self.output.insertPlainText(text)
+        self.output.ensureCursorVisible()
+
+    def finished(self, code, status):
+        self.read_output()
+        self.output.appendPlainText(f"\nProcess exited with code {code}.")
+        self.run_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        self.activity.emit(f"{self.kind} exited · {code}")
+
+    def error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.output.appendPlainText(self.process.errorString())
+            self.run_button.setEnabled(True)
+            self.stop_button.setEnabled(False)
+
+    def stop(self):
+        pid = self.process.processId()
+        if pid:
+            if os.name == "nt":
+                import subprocess
+                try:
+                    subprocess.run([str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"),
+                                    "/PID", str(pid), "/T", "/F"], timeout=2, capture_output=True,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            self.process.kill()
