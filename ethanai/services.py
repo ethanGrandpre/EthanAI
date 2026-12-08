@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -148,19 +149,20 @@ class Ollama:
         remote = setting(pref, "remote")
         return cls(remote, credential("remote/" + remote.rstrip("/")))
 
+    @contextmanager
     def request(self, method, path, data=None, stream=False, timeout=None):
-        with session() as client:
-            response = client.request(method, self.base + path, json=data, headers=self.headers,
-                                      stream=stream, timeout=timeout or (4, self.timeout), allow_redirects=False)
-        if not 200 <= response.status_code < 300:
-            with response:
+        with session() as client, client.request(
+            method, self.base + path, json=data, headers=self.headers, stream=stream,
+            timeout=timeout or (4, self.timeout), allow_redirects=False,
+        ) as response:
+            if not 200 <= response.status_code < 300:
                 detail = response.text[:400]
-            try:
-                detail = json.loads(detail).get("error", detail)
-            except (ValueError, AttributeError):
-                pass
-            raise ValueError(f"Ollama returned HTTP {response.status_code}: {detail}")
-        return response
+                try:
+                    detail = json.loads(detail).get("error", detail)
+                except (ValueError, AttributeError):
+                    pass
+                raise ValueError(f"Ollama returned HTTP {response.status_code}: {detail}")
+            yield response
 
     def json(self, method, path, data=None, timeout=None):
         with self.request(method, path, data, timeout=timeout) as response:
@@ -176,11 +178,20 @@ class Ollama:
             try:
                 with self.request("POST", path, payload, stream=True) as response:
                     connection[0] = response
+                    if stop.is_set():
+                        return
+                    if payload.get("stream") is False:
+                        updates.put(("item", response.json()))
+                        return
                     for line in response.iter_lines(chunk_size=512):
                         if stop.is_set():
                             return
-                        if line:
-                            updates.put(("item", json.loads(line)))
+                        if not line:
+                            continue
+                        event = json.loads(line)
+                        updates.put(("item", event))
+                        if event.get("done") or event.get("status") == "success" or event.get("error"):
+                            return
             except Exception as error:
                 updates.put(("error", error))
             finally:
@@ -224,6 +235,46 @@ class Ollama:
         if not result.get("done") and result.get("status") != "success":
             raise ValueError("Ollama closed the stream before completion.")
         return result
+
+    def installed_model(self, requested):
+        def normalize(name):
+            family, _, tag = name.lower().removeprefix("library/").partition(":")
+            return family, tag or "latest"
+
+        models = self.json("GET", "/api/tags", timeout=(4, 8)).get("models", [])
+        for entry in models:
+            name = entry.get("name") or entry.get("model") or ""
+            if normalize(name) != normalize(requested):
+                continue
+            if entry.get("remote_model") or entry.get("remote_host") or re.search(r"(?:[:/-])cloud(?:[:/-]|$)", name, re.I):
+                raise ValueError("Select a local model or switch to Cloud mode.")
+            return name
+        raise ValueError(f"{requested} is not installed in the running Ollama. Open Models to check your installed models.")
+
+    def chat(self, payload, stop, emit):
+        parts = []
+        thought = False
+
+        def event_received(event):
+            nonlocal thought
+            message = event.get("message") or {}
+            parts.append(message.get("content") or "")
+            thought = thought or bool(message.get("thinking"))
+            emit(event)
+
+        result = self.stream("/api/chat", payload, stop, event_received)
+        answer = "".join(parts)
+        if not answer.strip() and (payload.get("stream") or thought):
+            emit({"retrying": True})
+            fallback = {**payload, "stream": False}
+            if thought:
+                fallback["think"] = False
+            parts.clear()
+            result = self.stream("/api/chat", fallback, stop, event_received)
+            answer = "".join(parts)
+        if not answer.strip():
+            raise ValueError("Ollama finished without reply text. Retry, increase the output limit, or try a smaller model.")
+        return result, answer
 
 
 def model_path(override=""):

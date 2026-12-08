@@ -16,9 +16,9 @@ from .core import TEXT_LIMIT, asset_path
 from .math_html import Math
 
 PALETTES = {
-    "Midnight": ("#111419", "#15191f", "#1b2028", "#2a313b", "#edf1f7", "#a2acbc"),
-    "Dark": ("#18191b", "#1d1f22", "#242629", "#383b40", "#f2f2f3", "#aeb1b8"),
-    "Light": ("#f8f9fb", "#f0f2f6", "#ffffff", "#d0d6e0", "#172135", "#525f74"),
+    "Midnight": ("#191a1d", "#1e1f23", "#25262b", "#373840", "#f2f1ee", "#adaeb8"),
+    "Dark": ("#23211f", "#282623", "#302e2a", "#48433d", "#f4f0e7", "#c0b8ab"),
+    "Light": ("#faf8f4", "#f1eee9", "#f5f2ec", "#d9d4cb", "#242936", "#525d71"),
     "Terminal": ("#101612", "#141c17", "#1a251e", "#2c3b31", "#e1f2e6", "#9db9a7"),
 }
 
@@ -47,7 +47,7 @@ def stylesheet(theme, accent, size):
     QLabel {{background:transparent;}}
     QLabel#brand {{font-size:{size + 3}px; font-weight:750;}}
     QLabel#panelTitle, QLabel#chatTitle {{font-size:{size + 1}px; font-weight:700;}}
-    QLabel#welcomeTitle {{font-size:{size + 22}px; font-weight:730;}}
+    QLabel#welcomeTitle {{font-family:Georgia,'DejaVu Serif'; font-size:{size + 24}px; font-weight:500;}}
     QLabel#hint, QLabel#caption, QLabel#status {{color:{muted}; font-size:{small}px;}}
     QLabel#caption {{font-weight:650; letter-spacing:1px;}}
     QLabel#status, QComboBox#providerSelect, QComboBox#modelSelect, QLineEdit#modelField {{
@@ -89,7 +89,9 @@ def stylesheet(theme, accent, size):
     QMenu::item {{padding:7px 16px; border-radius:4px;}}
     QMenu::item:selected {{background:{line}; color:{light};}}
     QMenu::separator {{height:1px; background:{line}; margin:4px;}}
-    QFrame#composer {{background:{surface}; border:1px solid {line}; border-radius:10px;}}
+    QWidget#replyPanel {{background:{panel}; border-radius:7px;}}
+    QLabel#replyNotice {{font-size:{small}px; color:{muted};}}
+    QFrame#composer {{background:{surface}; border:1px solid {line}; border-radius:15px;}}
     QFrame#composer QLabel {{background:transparent;}}
     QPlainTextEdit, QTextBrowser, QListWidget, QTreeView {{
         background:{panel}; border:1px solid {line}; border-radius:6px; selection-background-color:{line};
@@ -97,7 +99,7 @@ def stylesheet(theme, accent, size):
     QTextBrowser#transcript {{background:{bg}; border:none;}}
     QPlainTextEdit#input {{
         background:transparent; border:none; border-radius:0; padding:1px 1px 1px 0;
-        font-family:'Consolas','DejaVu Sans Mono';
+        font-size:{size + 1}px;
     }}
     QPlainTextEdit#editor, QPlainTextEdit#terminalOutput, QLineEdit#terminalCommand {{
         font-family:'Consolas','DejaVu Sans Mono';

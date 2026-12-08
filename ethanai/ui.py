@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QSignalBlocker, Qt, QTimer, QUrl
@@ -62,6 +63,9 @@ class MainWindow(QMainWindow):
         self.external_consent = set()
         self.cloud_aliases = set()
         self.live_text = ""
+        self.reply_start = 0.0
+        self.reply_phase = ""
+        self.reply_seconds = -1
         self.dirty_render = False
         self.proposal_snapshots = []
         self.theme = "Midnight"
@@ -82,6 +86,8 @@ class MainWindow(QMainWindow):
         self.redraw = QTimer(self, interval=85)
         self.redraw.timeout.connect(self.flush_render)
         self.redraw.start()
+        self.reply_timer = QTimer(self, interval=1000)
+        self.reply_timer.timeout.connect(self.update_reply_progress)
 
     def open_store(self):
         custom = setting(self.pref, "storage")
@@ -145,7 +151,7 @@ class MainWindow(QMainWindow):
         self.model = QComboBox(editable=True, objectName="modelSelect")
         self.model.setAccessibleName("Model")
         self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.model.setMinimumWidth(166)
+        self.model.setMinimumWidth(184)
         self.model.setMaximumWidth(250)
         self.model.setMaxVisibleItems(12)
         self.model.setItemDelegate(ModelDelegate(self.model))
@@ -252,14 +258,14 @@ class MainWindow(QMainWindow):
         shell.addStretch(1)
         layout = QVBoxLayout(canvas)
         layout.setContentsMargins(0, 14, 0, 17)
-        layout.setSpacing(12)
+        layout.setSpacing(14)
 
         self.welcome = QWidget()
         welcome = QVBoxLayout(self.welcome)
         welcome.setContentsMargins(0, 0, 0, 10)
         welcome.setSpacing(10)
         self.welcome_mark = QLabel()
-        self.welcome_mark.setFixedSize(46, 46)
+        self.welcome_mark.setFixedSize(38, 38)
         welcome.addWidget(self.welcome_mark)
         welcome.addWidget(label("What are we building?", "welcomeTitle", True))
         self.top_space = QWidget()
@@ -276,10 +282,21 @@ class MainWindow(QMainWindow):
         self.transcript.anchorClicked.connect(self.transcript_action)
         layout.addWidget(self.transcript, 1)
 
+        self.reply_panel = QWidget(objectName="replyPanel")
+        self.reply_notice = label("", "replyNotice", True)
+        self.retry_reply = button("Retry reply", self.retry_generation, "quick")
+        reply_controls = row()
+        reply_controls.setContentsMargins(10, 5, 6, 5)
+        reply_controls.addWidget(self.reply_notice, 1)
+        reply_controls.addWidget(self.retry_reply, alignment=Qt.AlignmentFlag.AlignTop)
+        self.reply_panel.setLayout(reply_controls)
+        self.reply_panel.hide()
+        layout.addWidget(self.reply_panel)
+
         composer = QFrame(objectName="composer")
         compose = QVBoxLayout(composer)
-        compose.setContentsMargins(11, 9, 9, 8)
-        compose.setSpacing(3)
+        compose.setContentsMargins(15, 12, 11, 10)
+        compose.setSpacing(5)
         self.attachment_text = label("", "hint", True)
         self.attachment_text.hide()
         compose.addWidget(self.attachment_text)
@@ -368,7 +385,7 @@ class MainWindow(QMainWindow):
             color = accent_ink(accent) if style == "primary" else muted
             control.setIcon(line_icon(icon, color))
         self.brand_mark.setPixmap(brand_pixmap(25, accent))
-        self.welcome_mark.setPixmap(brand_pixmap(46, accent))
+        self.welcome_mark.setPixmap(brand_pixmap(38, accent))
         self.prompt.setPixmap(line_icon("prompt", accent).pixmap(16, 16))
         self.input.resize_input()
 
@@ -527,7 +544,7 @@ class MainWindow(QMainWindow):
         why = classification(self.pref, name)
         self.badge.setVisible(bool(why))
         self.badge.setToolTip(why)
-        self.model.setToolTip(why or "Current model. You can also enter a model name directly.")
+        self.model.setToolTip("\n".join(filter(None, (name, why))) or "Select or enter an Ollama model.")
 
     def show_models(self):
         self.models.show()
@@ -593,6 +610,7 @@ class MainWindow(QMainWindow):
     def set_chat(self, chat):
         self.chat = chat
         self.live_text = ""
+        self.show_reply_notice()
         self.proposal_snapshots = []
         self.review_button.hide()
         self.task_state.setText("Idle")
@@ -675,6 +693,8 @@ class MainWindow(QMainWindow):
         self.chat_title.setText(self.chat["title"])
         bg, panel, surface, line, color, muted = PALETTES.get(self.theme, PALETTES["Midnight"])
         accent = setting(self.pref, "accent")
+        if self.theme == "Light":
+            accent = QColor(accent).darker(155).name()
         empty = not (self.chat["messages"] or self.live_text)
         for widget in (self.welcome, self.top_space, self.quick_actions, self.bottom_space):
             widget.setVisible(empty)
@@ -689,7 +709,7 @@ class MainWindow(QMainWindow):
             messages.append({"content": self.live_text, "role": "assistant"})
         for i, message in enumerate(messages):
             is_user = message["role"] == "user"
-            title = "YOU" if is_user else "ETHANAI"
+            title = "You" if is_user else "EthanAI"
             shade = muted if is_user else accent
             body = markdown_html(message["content"])
             if message.get("images"):
@@ -703,15 +723,20 @@ class MainWindow(QMainWindow):
                     actions.extend([f'<a href="ethanai:copy/{i}/{j}">Copy code {j+1}</a>',
                                     f'<a href="ethanai:save/{i}/{j}">Save code {j+1}</a>'])
             links = " &nbsp;·&nbsp; ".join(actions)
-            items.append(f"""<table width="100%" cellspacing="0" cellpadding="12" bgcolor="{panel if is_user else bg}">
-                <tr><td><span style="font-weight:bold;color:{shade};">{title}</span>{body}
-                <p style="font-size:9pt;color:{muted};">{links}</p></td></tr></table><p style="font-size:3pt;">&nbsp;</p>""")
+            controls = f'<p style="font-size:9pt;color:{muted};">{links}</p>' if links else ""
+            side = "right" if is_user else "left"
+            width = "92%" if is_user else "100%"
+            fill = surface if is_user else bg
+            title_font = "Consolas, monospace" if not is_user else "Segoe UI, sans-serif"
+            items.append(f"""<table width="{width}" align="{side}" cellspacing="0" cellpadding="13" bgcolor="{fill}">
+                <tr><td><span style="font-family:{title_font};font-weight:bold;color:{shade};">{title}</span>
+                {body}{controls}</td></tr></table><p style="font-size:7pt;">&nbsp;</p>""")
         bar = self.transcript.verticalScrollBar()
         position = bar.value()
         bottom = bar.maximum() - position < 35
         self.transcript.setHtml(f"""
             <style>body {{ color:{color}; font-size:{int(setting(self.pref, 'font'))}px; }}
-            a {{ color:{accent}; }} p {{margin-top:8px;margin-bottom:8px;}}
+            a {{ color:{accent}; }} p {{margin-top:9px;margin-bottom:10px;line-height:135%;}}
             pre {{background:#151c28;color:#e2edff;white-space:pre-wrap;}}
             code {{font-family:Consolas,monospace;color:{accent};}}
             th {{background:{surface};border:1px solid {line};padding:5px;}}
@@ -816,6 +841,8 @@ class MainWindow(QMainWindow):
             self.clear_attachments()
             self.render_history()
             self.render(follow=True)
+            bar = self.transcript.verticalScrollBar()
+            bar.setValue(bar.maximum())
         else:
             self.chat["messages"].pop()
             self.chat["title"] = previous
@@ -825,17 +852,15 @@ class MainWindow(QMainWindow):
         provider = self.provider.currentText()
         mode = self.mode.currentText()
         if not MODEL_NAME.fullmatch(name):
-            self.set_status("Select or enter a valid Ollama model before sending.")
+            self.show_reply_notice("Select an Ollama model before sending.")
             return False
         if provider == "LOCAL" and self.is_cloud_model(name):
-            self.set_status("Switch to Cloud mode to use a cloud model.")
+            self.show_reply_notice("Switch to Cloud mode to use a cloud model.")
             return False
         try:
             service = Ollama.from_settings(self.pref)
             if provider == "CLOUD" and not service.headers:
                 raise ValueError("Add an Ollama cloud API key in Settings.")
-            if provider == "LOCAL" and name not in [self.model.itemText(i) for i in range(self.model.count())]:
-                raise ValueError("Select an installed local model. Refresh the model list after downloading a model.")
             key = (self.chat["id"], provider, service.base)
             if provider != "LOCAL" and key not in self.external_consent:
                 answer = QMessageBox.question(self, "Approve external inference",
@@ -880,45 +905,114 @@ class MainWindow(QMainWindow):
                 payload["options"] = {"temperature": float(setting(self.pref, "temperature")),
                                       "top_p": float(setting(self.pref, "top_p")), "num_predict": output}
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "Generate response", str(error))
+            self.show_reply_notice(str(error))
             return False
 
         self.live_text = ""
         self.model_updated()
         self.send_button.setEnabled(False)
         self.stop_button.show()
-        self.stats.setText("Generating · awaiting final Ollama metrics")
+        self.stats.setText("Waiting for Ollama metrics")
         self.set_status(f"{provider} · {name} · {mode}")
-        if mode == "Agent":
-            maximum = int(setting(self.pref, "agent_iterations"))
+        self.reply_start = time.monotonic()
+        self.set_reply_phase(f"Starting {name}…")
+        self.reply_timer.start()
+
+        maximum = int(setting(self.pref, "agent_iterations")) if mode == "Agent" else 0
+        if maximum:
             service.timeout = int(setting(self.pref, "agent_timeout"))
             self.task_state.setText("Requesting propose_project_edits…")
             self.review_button.hide()
             self.proposal_snapshots = []
-            self.generation = self.job(lambda stop, emit: propose(service, payload, maximum, stop, emit),
-                lambda result: self.agent_finished(root, context, result), self.generation_failed)
+        elif provider == "LOCAL":
+            service.timeout = 300
+
+        def run(stop, emit):
+            resolved = payload
+            if provider == "LOCAL":
+                resolved = {**payload, "model": service.installed_model(name)}
+            if maximum:
+                return propose(service, resolved, maximum, stop, emit)
+            return service.chat(resolved, stop, emit)
+
+        if maximum:
+            done = lambda result: self.agent_finished(root, context, result)
         else:
-            self.generation = self.job(lambda stop, emit: service.stream("/api/chat", payload, stop, emit),
-                lambda result: self.generation_finished(result, context), self.generation_failed, self.stream_event)
+            done = lambda result: self.generation_finished(result[0], context, result[1])
+        self.generation = self.job(run, done, lambda error: self.generation_failed(error, provider), self.stream_event)
         return True
 
-    def stream_event(self, event):
-        if self.generation:
-            self.live_text += event.get("message", {}).get("content", "")
-            self.dirty_render = True
+    def show_reply_notice(self, text="", retry=False, detail=""):
+        self.reply_notice.setText(text)
+        self.reply_notice.setToolTip(detail or text)
+        self.retry_reply.setVisible(retry)
+        self.reply_panel.setVisible(bool(text))
 
-    def generation_failed(self, text):
+    def retry_generation(self):
+        messages = self.chat["messages"]
+        if not self.generation and messages and messages[-1]["role"] == "user":
+            if not self.start_generation() and self.reply_panel.isVisible():
+                self.retry_reply.show()
+
+    def set_reply_phase(self, phase):
+        if phase == self.reply_phase:
+            return
+        self.reply_phase = phase
+        self.reply_seconds = -1
+        self.update_reply_progress()
+
+    def update_reply_progress(self):
+        elapsed = int(time.monotonic() - self.reply_start)
+        if elapsed == self.reply_seconds:
+            return
+        self.reply_seconds = elapsed
+        duration = f"{elapsed // 60}:{elapsed % 60:02d}"
+        self.show_reply_notice(f"{self.reply_phase}  ·  {duration}")
+
+    def stream_event(self, event):
+        if not self.generation or self.generation.cancel.is_set():
+            return
+        message = event.get("message") or {}
+        part = message.get("content") or ""
+        if part:
+            self.live_text += part
+            self.set_reply_phase("Writing reply…")
+            self.dirty_render = True
+        elif event.get("retrying"):
+            self.set_reply_phase("Trying again for reply text…")
+        elif message.get("thinking"):
+            self.set_reply_phase("Model is thinking…")
+
+    def generation_failed(self, error, provider):
+        lower = error.lower()
+        retry = not self.live_text.strip()
+        if error == "Cancelled.":
+            text = "Reply stopped."
+        elif provider == "LOCAL" and any(word in lower for word in ("10061", "connection refused", "failed to establish a new connection")):
+            text = "Ollama is offline. Open Ollama from the Windows Start menu, then retry."
+        elif any(word in lower for word in ("memory", "out of memory", "allocat")):
+            text = "Ollama could not load the model into memory. Try a smaller model or lower the context limit in Settings."
+        elif any(word in lower for word in ("timed out", "timeout")):
+            text = "Ollama took too long to reply. Try a smaller model or check that Ollama is running."
+        else:
+            text = error[:240]
+        if not retry:
+            text += " Partial reply saved."
         self.end_generation(status=text)
-        self.task_state.setText(text if text == "Cancelled." else "Request stopped")
+        self.show_reply_notice(text, retry=retry, detail=error)
+        self.task_state.setText("Request stopped")
         self.stats.setText("Final generation metrics unavailable.")
 
     def end_generation(self, text="", status="Response complete"):
         final = text or self.live_text
-        if final:
+        if final.strip():
             self.chat["messages"].append({"role": "assistant", "content": final})
             self.store.save(self.chat)
         self.live_text = ""
         self.generation = None
+        self.reply_timer.stop()
+        self.reply_phase = ""
+        self.show_reply_notice()
         self.send_button.setEnabled(True)
         self.stop_button.hide()
         self.set_status(status)
@@ -1023,6 +1117,7 @@ class MainWindow(QMainWindow):
     def cancel(self):
         if self.generation:
             self.generation.cancel.set()
+            self.set_reply_phase("Stopping…")
             self.set_status("Stopping generation…")
             self.task_state.setText("Stopping request…")
         elif self.terminal.isVisible():

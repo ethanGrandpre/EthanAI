@@ -28,6 +28,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionResetError, ConnectionAbortedError):
+            # Stop and terminal stream markers can close the client immediately.
+            pass
+
     def response(self, data):
         body = json.dumps(data).encode()
         self.send_response(200)
@@ -51,6 +58,14 @@ class Handler(BaseHTTPRequestHandler):
             self.response({"message": {"tool_calls": [{"function": {"name": "propose_project_edits",
                            "arguments": {"summary": "Review", "checklist": ["Check"], "edits": []}}}]}, "done": True})
             return
+        elif payload.get("stream") is False:
+            content = "" if payload.get("model") == "silent" else "Recovered reply"
+            self.response({"message": {"content": content}, "done": True, "eval_count": 2})
+            return
+        elif payload.get("model") in {"recover", "silent"}:
+            events = [{"message": {"thinking": "Thinking"}, "done": True, "done_reason": "length"}]
+        elif payload.get("messages", [{}])[-1].get("content") == "Fixture: no reply":
+            events = [{"error": "model requires more system memory"}]
         else:
             events = [{"message": {"content": "Working "}},
                       {"message": {"content": "now"}, "done": True, "eval_count": 2, "prompt_eval_count": 5}]
@@ -90,6 +105,20 @@ class Services(unittest.TestCase):
             result = self.client.stream("/api/chat", {"model": model["name"]}, threading.Event(), events.append)
             self.assertEqual("".join(event["message"]["content"] for event in events), "Working now")
             self.assertEqual(result["prompt_eval_count"], 5)
+
+    def test_empty_stream_recovers_or_reports_no_reply(self):
+        events = []
+        result, answer = self.client.chat({"model": "recover", "stream": True}, threading.Event(), events.append)
+        self.assertEqual(answer, "Recovered reply")
+        self.assertEqual(result["eval_count"], 2)
+        self.assertIn({"retrying": True}, events)
+        with self.assertRaisesRegex(ValueError, "finished without reply text"):
+            self.client.chat({"model": "silent", "stream": True}, threading.Event(), lambda _: None)
+
+    def test_installed_model_resolves_default_tag_and_surfaces_missing_model(self):
+        self.assertEqual(self.client.installed_model("library/QWEN3:4B"), "qwen3:4b")
+        with self.assertRaisesRegex(ValueError, "not installed"):
+            self.client.installed_model("dolphin3")
 
     def test_cancel_blocking_stream(self):
         stop = threading.Event()
@@ -258,6 +287,7 @@ class StorageAndUI(unittest.TestCase):
                 window.model.setCurrentIndex(1)
                 window.input.setPlainText("Hello")
                 window.send()
+                self.assertIn("Starting", window.reply_notice.text())
                 self.wait_for(lambda: window.generation is None and len(window.chat["messages"]) == 2)
                 self.assertEqual(window.store.read(window.chat["id"])["messages"][-1]["content"], "Working now")
                 self.assertIn("Input tokens  5", window.stats.text())
@@ -265,6 +295,13 @@ class StorageAndUI(unittest.TestCase):
                 self.assertTrue(window.transcript.isVisible())
                 window.details_button.click()
                 self.assertTrue(window.details.isVisible())
+                window.input.setPlainText("Fixture: no reply")
+                window.send()
+                self.wait_for(lambda: window.generation is None and window.retry_reply.isVisible())
+                self.assertIn("smaller model", window.reply_notice.text())
+                window.retry_reply.click()
+                self.wait_for(lambda: window.generation is None and window.retry_reply.isVisible())
+                self.assertEqual([item["role"] for item in window.chat["messages"]], ["user", "assistant", "user"])
                 window.close()
                 self.wait_for(lambda: not window.jobs)
         finally:

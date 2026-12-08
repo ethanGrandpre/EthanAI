@@ -1,6 +1,7 @@
 """Exercise the public registry and a disposable local Ollama server."""
 
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -9,7 +10,7 @@ import requests
 
 from ethanai.services import Ollama, download_size, model_manifest, official_library, storage
 
-MODEL = "smollm2:135m"
+MODEL = os.environ.get("ETHANAI_LIVE_TEST_MODEL") or "smollm2:135m"
 
 
 def main():
@@ -42,13 +43,34 @@ def main():
     assert stats["total"] and stats["reclaim"], stats
     print(f"Pulled {MODEL}. Registry required {required:,} bytes, local files use {stats['total']:,} bytes.", flush=True)
 
-    tokens = []
-    response = client.stream("/api/chat", {"model": MODEL, "messages": [
-        {"role": "user", "content": "Reply with a short greeting."}], "stream": True,
-        "options": {"num_predict": 12, "num_ctx": 512, "num_gpu": 0}}, threading.Event(),
-        lambda event: tokens.append(event.get("message", {}).get("content", "")))
-    assert "".join(tokens).strip(), "The real model response was empty."
-    assert response["eval_count"] > 0
+    # Exercise the desktop Send action, the actual local runner, and transcript persistence.
+    from PySide6.QtWidgets import QApplication
+    from ethanai.ui import MainWindow
+
+    app = QApplication([])
+    with tempfile.TemporaryDirectory() as data:
+        os.environ["ETHANAI_TEST_DATA"] = data
+        window = MainWindow()
+        window.pref.setValue("gpu", "0")
+        window.pref.setValue("context", "2048")
+        window.pref.setValue("output", "32")
+        window.show()
+        window.select_local(MODEL)
+        window.input.setPlainText("Reply with a short greeting.")
+        window.send()
+        limit = time.monotonic() + 240
+        while window.generation and time.monotonic() < limit:
+            app.processEvents()
+            time.sleep(.02)
+        assert not window.generation, f"Desktop inference timed out: {window.reply_notice.text()}"
+        messages = window.store.read(window.chat["id"])["messages"]
+        assert len(messages) == 2 and messages[-1]["role"] == "assistant", window.reply_notice.text()
+        assert messages[-1]["content"].strip()
+        assert "Output tokens" in window.stats.text() and "Output tokens  Unavailable" not in window.stats.text()
+        assert messages[-1]["content"].strip()[:15] in window.transcript.toPlainText()
+        window.close()
+        print(f"{MODEL} produced a visible reply through the desktop Send action.", flush=True)
+
     running = client.json("GET", "/api/ps")["models"]
     assert any(item["name"] == MODEL for item in running)
     client.json("POST", "/api/generate", {"model": MODEL, "stream": False, "keep_alive": 0})

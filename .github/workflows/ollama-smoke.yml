@@ -2,6 +2,12 @@ name: Live Ollama integration
 
 on:
   workflow_dispatch:
+    inputs:
+      model:
+        description: Ollama model to verify
+        type: choice
+        options: ['smollm2:135m', 'dolphin3:latest']
+        default: 'smollm2:135m'
 
 permissions:
   contents: read
@@ -25,6 +31,8 @@ jobs:
       - name: Verify discovery, download, chat and deletion
         env:
           PYTHONPATH: .
+          QT_QPA_PLATFORM: offscreen
+          ETHANAI_LIVE_TEST_MODEL: ${{ inputs.model }}
         run: |
           export ETHANAI_LIVE_TEST_MODELS="${RUNNER_TEMP}/ethan-ollama/models"
           python tests/live_ollama.py
