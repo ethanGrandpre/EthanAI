@@ -18,7 +18,8 @@ from . import VERSION
 from .agent import INSTRUCTIONS, propose
 from .appearance import brand_pixmap, line_icon
 from .core import CODE, MODEL_NAME, Store, attachment, byte_size, context_messages, data_path, is_true, setting, settings
-from .dialogs import Preferences, latest_release, verify_update
+from .dialogs import HostDialog, Preferences, latest_release, verify_update
+from .google_dialog import GoogleDialog
 from .models import Models
 from .services import Job, Ollama, label as classification, model_path, resources
 from .widgets import (
@@ -50,7 +51,7 @@ class ModelDelegate(QStyledItemDelegate):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("EthanAI")
+        self.setWindowTitle(f"EthanAI {VERSION}")
         self.setMinimumSize(850, 600)
         self.resize(1250, 780)
         self.pref = settings()
@@ -69,6 +70,8 @@ class MainWindow(QMainWindow):
         self.dirty_render = False
         self.proposal_snapshots = []
         self.theme = "Midnight"
+        self.host_dialog = HostDialog(self)
+        self.google_dialog = GoogleDialog(self)
         self.models = Models(self.pref, self)
         self.models.selected.connect(self.select_local)
         self.models.changed.connect(self.refresh_models)
@@ -162,6 +165,7 @@ class MainWindow(QMainWindow):
         self.model.activated.connect(lambda _: self.model_updated())
         bar.addWidget(self.model)
         bar.addWidget(button("Models", self.show_models, "nav"))
+        bar.addWidget(button("Host Server", self.show_host_server, "nav"))
         bar.addWidget(self.icon_button("Settings", "settings", self.show_settings, shortcut="Ctrl+,"))
         outer.addWidget(top)
         outer.addWidget(QWidget(objectName="divider"))
@@ -267,7 +271,7 @@ class MainWindow(QMainWindow):
         self.welcome_mark = QLabel()
         self.welcome_mark.setFixedSize(38, 38)
         welcome.addWidget(self.welcome_mark)
-        welcome.addWidget(label("What are we building?", "welcomeTitle", True))
+        welcome.addWidget(label("What can I help you with?", "welcomeTitle", True))
         self.top_space = QWidget()
         layout.addWidget(self.top_space, 4)
         layout.addWidget(self.welcome)
@@ -317,6 +321,7 @@ class MainWindow(QMainWindow):
         self.mode.setToolTip("Chat for conversation, Code for programming help, Agent for reviewable workspace proposals.")
         self.mode.currentTextChanged.connect(self.switch_mode)
         self.attach_button = self.icon_button("Attach files", "attach", self.attach, visible_text="Attach", style="nav")
+        self.google_button = button("Google Workspace", self.show_google, "nav")
         self.remove_attach = button("Clear attachments", self.clear_attachments, "nav")
         self.remove_attach.hide()
         self.send_button = self.icon_button("Send message", "send", self.send, visible_text="Send",
@@ -324,12 +329,14 @@ class MainWindow(QMainWindow):
         self.stop_button = button("Stop", self.cancel, "nav")
         self.stop_button.setToolTip("Stop generation (Esc)")
         self.stop_button.hide()
-        compose.addLayout(row(self.mode, self.attach_button, self.remove_attach, None, self.stop_button, self.send_button))
+        compose.addLayout(row(self.mode, self.attach_button, self.google_button, self.remove_attach,
+                              None, self.stop_button, self.send_button))
         layout.addWidget(composer)
 
         self.quick_actions = QWidget()
         self.browse_prompt = button("Browse models", self.show_models, "quick")
         actions = row(self.browse_prompt,
+                      button("Set up cloud models", self.show_cloud_setup, "quick"),
                       button("Open a project", self.open_project, "quick"), None)
         actions.setSpacing(6)
         actions.setContentsMargins(0, 0, 0, 0)
@@ -489,10 +496,11 @@ class MainWindow(QMainWindow):
             self.set_status(str(error))
             return
 
+        if mode == "CLOUD" and not service.headers:
+            self.connection.setText("CLOUD · Add your Ollama API key in Settings")
+            return
+
         def retrieve(stop, emit):
-            if mode == "CLOUD":
-                payload = service.json("GET", "/api/tags", timeout=(3, 8))
-                return payload.get("models", [])
             return service.json("GET", "/api/tags", timeout=(3, 8)).get("models", [])
 
         def populate(entries):
@@ -524,6 +532,8 @@ class MainWindow(QMainWindow):
                 self.connection.setToolTip(error)
                 if mode == "LOCAL":
                     self.set_status("Ollama offline · /help for setup")
+                elif mode == "CLOUD":
+                    self.set_status("Cloud model list unavailable · Check your API key in Settings")
 
         self.job(retrieve, populate, unavailable)
 
@@ -558,11 +568,24 @@ class MainWindow(QMainWindow):
         self.model.setEditText(model)
         self.model_updated()
 
-    def show_settings(self):
+    def show_host_server(self):
+        if self.provider.currentText() == "LOCAL":
+            model = self.model.currentText().strip()
+        else:
+            model = setting(self.pref, "model_LOCAL").strip()
+        self.host_dialog.open_for("" if self.is_cloud_model(model) else model)
+
+    def show_cloud_setup(self):
+        self.show_settings(cloud_setup=True)
+
+    def show_settings(self, cloud_setup=False):
         if not self.can_navigate():
             return
         old = setting(self.pref, "storage")
-        if Preferences(self.pref, self).exec():
+        dialog = Preferences(self.pref, self)
+        if cloud_setup:
+            dialog.fields["provider"].setCurrentText("CLOUD")
+        if dialog.exec():
             if setting(self.pref, "storage") != old:
                 self.store = self.open_store()
                 self.new_chat()
@@ -674,6 +697,20 @@ class MainWindow(QMainWindow):
                 self.attachments.append(attachment(Path(filename)))
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Attachment", str(error))
+        self.update_attachments()
+
+    def show_google(self):
+        if self.generation:
+            return
+        if len(self.attachments) >= 4:
+            QMessageBox.information(self, "Attachments", "Clear attachments before adding more than four.")
+            return
+        if self.google_dialog.open_workspace():
+            self.attachments.append(self.google_dialog.attachment)
+            self.update_attachments()
+            self.input.setFocus()
+
+    def update_attachments(self):
         names = ", ".join(a["name"] for a in self.attachments)
         self.attachment_text.setText(names)
         self.attachment_text.setVisible(bool(names))
@@ -798,7 +835,7 @@ class MainWindow(QMainWindow):
         command, _, arg = text.partition(" ")
         actions = {
             "/help": self.help_dialog, "/models": self.show_models,
-            "/settings": self.show_settings, "/terminal": self.toggle_terminal,
+            "/settings": self.show_settings, "/terminal": self.toggle_terminal, "/google": self.show_google,
             "/memory": self.memory, "/stats": lambda: self.set_details(True),
         }
         if command in actions:
@@ -860,7 +897,7 @@ class MainWindow(QMainWindow):
         try:
             service = Ollama.from_settings(self.pref)
             if provider == "CLOUD" and not service.headers:
-                raise ValueError("Add an Ollama cloud API key in Settings.")
+                raise ValueError("Open Settings, choose Get Ollama API key, then paste and save your key.")
             key = (self.chat["id"], provider, service.base)
             if provider != "LOCAL" and key not in self.external_consent:
                 answer = QMessageBox.question(self, "Approve external inference",
@@ -931,6 +968,21 @@ class MainWindow(QMainWindow):
             resolved = payload
             if provider == "LOCAL":
                 resolved = {**payload, "model": service.installed_model(name)}
+                try:
+                    running = service.json("GET", "/api/ps", timeout=(2, 3)).get("models")
+                except (OSError, ValueError):
+                    running = None
+                if running is None:
+                    phase = "Preparing the local model…"
+                elif any((model.get("name") or model.get("model")) == resolved["model"] for model in running):
+                    phase = "Model ready · Preparing your prompt…"
+                else:
+                    phase = "Loading model…"
+            elif provider == "CLOUD":
+                phase = "Waiting for the cloud model…"
+            else:
+                phase = "Waiting for the remote model…"
+            emit({"phase": phase})
             if maximum:
                 return propose(service, resolved, maximum, stop, emit)
             return service.chat(resolved, stop, emit)
@@ -978,6 +1030,8 @@ class MainWindow(QMainWindow):
             self.live_text += part
             self.set_reply_phase("Writing reply…")
             self.dirty_render = True
+        elif event.get("phase"):
+            self.set_reply_phase(event["phase"])
         elif event.get("retrying"):
             self.set_reply_phase("Trying again for reply text…")
         elif message.get("thinking"):
@@ -1173,10 +1227,13 @@ class MainWindow(QMainWindow):
             installer = box.addButton("Official Ollama installer", QMessageBox.ButtonRole.ActionRole)
             browse = box.addButton("Choose a model", QMessageBox.ButtonRole.ActionRole)
             browse.setEnabled(bool(version))
+            cloud = box.addButton("Set up cloud models", QMessageBox.ButtonRole.ActionRole)
             box.addButton("Continue", QMessageBox.ButtonRole.AcceptRole)
             box.exec()
             if box.clickedButton() == installer:
                 QDesktopServices.openUrl(QUrl("https://ollama.com/download/windows"))
+            if box.clickedButton() == cloud:
+                self.show_cloud_setup()
             if box.clickedButton() == browse:
                 self.show_models()
                 self.models.tabs.setCurrentIndex(0)
@@ -1249,4 +1306,5 @@ class MainWindow(QMainWindow):
         self.models.queue.clear()
         self.models.cancel()
         self.terminal.stop_all()
+        self.host_dialog.stop()
         super().closeEvent(event)

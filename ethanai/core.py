@@ -14,8 +14,8 @@ DEFAULTS = {
     "provider": "LOCAL", "remote": "https://", "model_LOCAL": "", "model_CLOUD": "",
     "model_REMOTE": "", "system": "", "temperature": "0.7", "top_p": "0.9",
     "top_k": "40", "context": "4096", "output": "1024", "seed": "-1",
-    "gpu": "-1", "stream": "true", "keepalive": "5m", "theme": "Midnight",
-    "accent": "#549aff", "font": "14", "storage": "", "updates": "true",
+    "gpu": "-1", "stream": "true", "keepalive": "5m", "theme": "Dark",
+    "accent": "#db987a", "font": "14", "storage": "", "updates": "true",
     "memory": "false", "agent_reads": "false", "agent_iterations": "3",
     "agent_timeout": "60", "models_dir": "",
 }

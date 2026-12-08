@@ -1,18 +1,125 @@
 import hashlib
+import ipaddress
 import re
+import socket
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+import psutil
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QInputDialog, QLineEdit, QMessageBox, QPlainTextEdit, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
+    QInputDialog, QLineEdit, QMessageBox, QPlainTextEdit, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QDesktopServices
 
 from . import REPOSITORY, VERSION
-from .core import DEFAULTS, data_path, is_true, setting
+from .core import DEFAULTS, MODEL_NAME, data_path, is_true, setting
+from .host import HostServer
 from .services import Cancelled, Ollama, credential, session, version_tuple
 from .widgets import PALETTES, button, label, row
+
+
+class HostDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("EthanAI · Host Server")
+        self.setMinimumWidth(510)
+        self.server = None
+        self.model = ""
+        layout = QVBoxLayout(self)
+        notice = label("Share a local model over a trusted network. Anyone with the connection "
+                       "address can send prompts. HTTP traffic is unencrypted.")
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.model_name = QLineEdit(readOnly=True)
+        self.network = QComboBox()
+        self.port = QSpinBox(minimum=1024, maximum=65535, value=11435)
+        self.address = QLineEdit(readOnly=True, placeholderText="Start the server to get an address")
+        form.addRow("Model name", self.model_name)
+        form.addRow("Host IP", self.network)
+        form.addRow("Port", self.port)
+        form.addRow("Address for receive.py", self.address)
+        self.status = label("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        actions = row()
+        layout.addLayout(actions)
+        self.toggle = button("Start Server", self.toggle_server)
+        self.copy = button("Copy Address", self.copy_address)
+        actions.addWidget(self.toggle)
+        actions.addWidget(self.copy)
+        actions.addStretch()
+        actions.addWidget(button("Close", self.close))
+        self.update_controls()
+
+    def open_for(self, model):
+        if self.server is None:
+            previous = self.network.currentData()
+            self.network.clear()
+            for interface, addresses in psutil.net_if_addrs().items():
+                for address in addresses:
+                    if address.family != socket.AF_INET:
+                        continue
+                    ip = ipaddress.IPv4Address(address.address)
+                    if ip.is_private and not ip.is_loopback:
+                        self.network.addItem(f"{address.address} ({interface})", address.address)
+            self.network.addItem("127.0.0.1 (this computer only)", "127.0.0.1")
+            index = self.network.findData(previous)
+            if index != -1:
+                self.network.setCurrentIndex(index)
+            self.model = model
+            self.model_name.setText(model)
+            self.update_controls()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def toggle_server(self):
+        if self.server is not None:
+            self.stop()
+            return
+        try:
+            pref = self.parent().pref
+            options = {
+                "num_ctx": int(setting(pref, "context")),
+                "num_predict": int(setting(pref, "output")),
+                "temperature": float(setting(pref, "temperature")),
+                "top_p": float(setting(pref, "top_p")),
+                "top_k": int(setting(pref, "top_k")),
+            }
+            self.server = HostServer(self.network.currentData(), self.port.value(), self.model, options)
+        except (OSError, ValueError) as error:
+            self.status.setText(f"Could not start the server. {error}")
+            return
+        self.update_controls()
+        self.address.setText(self.server.url)
+
+    def update_controls(self):
+        running = self.server is not None
+        self.network.setEnabled(not running)
+        self.port.setEnabled(not running)
+        self.copy.setEnabled(running)
+        self.toggle.setText("Stop Server" if running else "Start Server")
+        self.toggle.setEnabled(running or bool(MODEL_NAME.fullmatch(self.model)))
+        if running:
+            self.status.setText("Server running. Paste the full address and model name into receive.py.")
+        elif MODEL_NAME.fullmatch(self.model):
+            self.status.setText("Keep Ollama running while you host this model.")
+        else:
+            self.status.setText("Choose an installed local model in EthanAI before starting the server.")
+
+    def copy_address(self):
+        self.address.selectAll()
+        self.address.copy()
+
+    def stop(self):
+        if self.server is not None:
+            self.server.stop()
+            self.server = None
+        self.address.clear()
+        self.update_controls()
 
 
 class Preferences(QDialog):
@@ -29,6 +136,16 @@ class Preferences(QDialog):
         form = self.page(tabs, "Inference")
         self.add(form, "provider", "Inference location", ["LOCAL", "CLOUD", "REMOTE"])
         self.add(form, "remote", "Remote Ollama URL", tip="Use HTTPS for authenticated remote servers.")
+        form.addRow(label(
+            "1. Sign in at Ollama and create an API key.\n"
+            "2. Paste it below, choose CLOUD as the inference location, and save.\n"
+            "3. Choose a cloud model in the main window. If the model list is unavailable, "
+            "enter its exact name from the Ollama Cloud catalog.", "hint", True))
+        form.addRow(row(
+            button("Get Ollama API key", lambda: QDesktopServices.openUrl(QUrl("https://ollama.com/settings/keys"))),
+            button("Browse cloud models", lambda: QDesktopServices.openUrl(QUrl("https://ollama.com/search?c=cloud"))),
+            None,
+        ))
         self.cloud_token = self.token(form, "Ollama cloud API key")
         self.remote_token = self.token(form, "Remote API key")
         self.add(form, "model_LOCAL", "Default local model")

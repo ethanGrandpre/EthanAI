@@ -9,14 +9,20 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
+from ethanai import google
 from ethanai.agent import propose, validate_proposal
 from ethanai.core import Store, context_messages
+from ethanai.host import HostServer
 from ethanai.services import Cancelled, Ollama, allocated_bytes, credential, download_size, storage, version_tuple
 from ethanai.ui import MainWindow
 from ethanai.widgets import TerminalSession, atomic_write, markdown_html, secure_file
@@ -43,6 +49,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/api/ps":
+            self.response({"models": []})
+            return
         self.response({"models": [{"name": "gemma3:1b"}, {"name": "qwen3:4b"}]})
 
     def do_DELETE(self):
@@ -74,6 +83,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             for event in events:
+                if payload.get("messages", [{}])[-1].get("content") == "Fixture: phases":
+                    time.sleep(.25)
                 body = json.dumps(event).encode() + b"\n"
                 self.wfile.write(f"{len(body):x}\r\n".encode() + body + b"\r\n")
                 self.wfile.flush()
@@ -119,6 +130,31 @@ class Services(unittest.TestCase):
         self.assertEqual(self.client.installed_model("library/QWEN3:4B"), "qwen3:4b")
         with self.assertRaisesRegex(ValueError, "not installed"):
             self.client.installed_model("dolphin3")
+
+    def test_host_server_accepts_receiver_and_protects_ollama_routes(self):
+        host = HostServer("127.0.0.1", 0, "gemma3:1b", {"num_ctx": 4096, "num_predict": 1024})
+        self.addCleanup(host.stop)
+
+        def request(url, model="gemma3:1b"):
+            body = json.dumps({"model": model, "stream": True,
+                               "messages": [{"role": "user", "content": "Hello"}]}).encode()
+            return urlopen(Request(url, data=body, headers={"Content-Type": "application/json"}), timeout=3)
+
+        with patch("ethanai.host.Ollama", return_value=self.client):
+            with request(host.url + "/api/chat") as response:
+                events = [json.loads(line) for line in response]
+        self.assertEqual("".join(event.get("message", {}).get("content", "") for event in events), "Working now")
+        self.assertEqual(events[-1], {"done": True})
+
+        for url, model, status in [
+            (f"http://127.0.0.1:{host.server_port}/api/chat", "gemma3:1b", 404),
+            (host.url + "/api/pull", "gemma3:1b", 404),
+            (host.url + "/api/chat", "qwen3:4b", 400),
+        ]:
+            with self.assertRaises(HTTPError) as error:
+                request(url, model)
+            with error.exception as response:
+                self.assertEqual(response.code, status)
 
     def test_cancel_blocking_stream(self):
         stop = threading.Event()
@@ -191,6 +227,50 @@ class Services(unittest.TestCase):
         self.assertEqual(version_tuple("v2.0.0-rc1"), (0, 0, 0))
 
 
+class GoogleWorkspace(unittest.TestCase):
+    def test_oauth_callback_requires_state_and_exchanges_code_with_pkce(self):
+        browser_results = []
+        browser_threads = []
+
+        def launch(url):
+            params = parse_qs(urlsplit(url).query)
+
+            def callback():
+                redirect = params["redirect_uri"][0]
+                for state in ("wrong", params["state"][0]):
+                    query = urlencode({"state": state, "code": "example-code"})
+                    try:
+                        with urlopen(f"{redirect}?{query}", timeout=3) as response:
+                            browser_results.append(response.status)
+                    except HTTPError as error:
+                        with error:
+                            browser_results.append(error.code)
+
+            worker = threading.Thread(target=callback, daemon=True)
+            browser_threads.append(worker)
+            worker.start()
+            self.assertEqual(params["code_challenge_method"], ["S256"])
+
+        with patch("ethanai.google.token", return_value={"refresh_token": "refresh", "scope": " ".join(google.SCOPES)}) as exchange:
+            connection = google.connect({"client_id": "client", "client_secret": "secret"}, threading.Event(), launch)
+        browser_threads[0].join(timeout=3)
+        self.assertEqual(browser_results, [400, 200])
+        self.assertEqual(connection["refresh_token"], "refresh")
+        self.assertEqual(exchange.call_args.kwargs["code"], "example-code")
+        self.assertTrue(exchange.call_args.kwargs["code_verifier"])
+
+    def test_document_validates_links_and_reads_tabs(self):
+        with self.assertRaisesRegex(ValueError, "Google Docs"):
+            google.read_document({}, "https://example.com/document/d/abc/edit")
+        body = {"content": [{"paragraph": {"elements": [{"textRun": {"content": "A document.\n"}}]}}]}
+        with patch("ethanai.google.google_get", return_value={
+            "title": "Notes", "tabs": [{"documentTab": {"body": body}}],
+        }) as get:
+            result = google.read_document({}, "https://docs.google.com/document/d/abc/edit")
+        self.assertEqual(result, ("Notes", "A document."))
+        self.assertEqual(get.call_args.args[1], "docs/v1/documents/abc")
+
+
 class StorageAndUI(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -257,6 +337,27 @@ class StorageAndUI(unittest.TestCase):
         self.assertIn("Process exited with code 0", rendered)
         self.assertIn('\n"Ethan CMD"', rendered)
 
+    def test_google_preview_adds_only_reviewed_text(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"ETHANAI_TEST_DATA": directory}), \
+                patch("ethanai.google_dialog.credential", return_value='{"refresh_token":"example"}'), \
+                patch("ethanai.google.upcoming_events", return_value=("Upcoming", "Private event")):
+            window = MainWindow()
+            dialog = window.google_dialog
+
+            def review():
+                dialog.calendar()
+                self.wait_for(lambda: dialog.preview.toPlainText() == "Private event")
+                self.assertEqual(window.attachments, [])
+                dialog.preview.setPlainText("Edited event")
+                dialog.add_to_message()
+
+            QTimer.singleShot(0, review)
+            window.show_google()
+            self.assertIn("Edited event", window.attachments[0]["text"])
+            self.assertNotIn("Private event", window.attachments[0]["text"])
+            window.close()
+            self.wait_for(lambda: not window.jobs)
+
     def test_window_stream_and_save(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -285,9 +386,11 @@ class StorageAndUI(unittest.TestCase):
                 window.terminal_button.click()
                 self.assertFalse(window.terminal.isVisible())
                 window.model.setCurrentIndex(1)
-                window.input.setPlainText("Hello")
+                window.input.setPlainText("Fixture: phases")
                 window.send()
                 self.assertIn("Starting", window.reply_notice.text())
+                self.wait_for(lambda: "Loading model" in window.reply_notice.text())
+                self.wait_for(lambda: "Writing reply" in window.reply_notice.text())
                 self.wait_for(lambda: window.generation is None and len(window.chat["messages"]) == 2)
                 self.assertEqual(window.store.read(window.chat["id"])["messages"][-1]["content"], "Working now")
                 self.assertIn("Input tokens  5", window.stats.text())
